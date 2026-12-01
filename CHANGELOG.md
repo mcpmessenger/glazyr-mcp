@@ -1,6 +1,26 @@
 # Changelog
 
-## 0.3.4 - unreleased (branch 0.3.4)
+## 0.3.5 - unreleased
+
+Bridge only; the browser bundle is unchanged.
+
+- Fix: a failed navigate's error text could carry a credential-bearing
+  URL out of the bridge. The target URL and the still-showing page URL
+  are now redacted (credential-named query values stripped, per
+  `redact_url`) in the agent-facing failure message, `last_error`, and
+  the trace outcome; free-form exception text from the navigate attempt
+  is scrubbed for embedded URLs the same way. The producer-death record
+  redacts the dead page's URL at capture, so the death message and
+  `glazyr_status` inherit the redaction, and the status DESYNC line
+  redacts both URLs it prints. Regression coverage:
+  `tests/test_error_redaction.py`.
+- The external acceptance suite now fails a test when a tool returns an
+  MCP error instead of treating the error text as page content (the
+  miss that let a typed-then-errored `glazyr_type` pass in November);
+  tests that deliberately exercise an error path opt out explicitly.
+
+
+## 0.3.4
 
 Glazyr Trace, per TRACE_FORMAT.md (Draft v0.4, copied into this repo
 with its conformance fixtures). Bridge and launcher only; the browser

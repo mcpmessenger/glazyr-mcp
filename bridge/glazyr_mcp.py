@@ -67,7 +67,7 @@ from urllib.parse import urlparse
 
 # The bridge's own version - the single source for trace emitter
 # identity (v0.3.4; before, it lived only in the docstring).
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 
 # FastMCP's settings read .env from the CWD; pin CWD to the bridge dir so
 # any client's working directory can't break startup.
@@ -391,7 +391,7 @@ def _drop_dead_state(detail, via):
     applied by DOM id to whatever page the fresh browser loaded) - and
     trace freshness dead + invalidation{producer_dead}. Returns the
     explicit error for the caller. Never relaunches by itself."""
-    died_url, died_seq = _state['page_url'], _state['seq']
+    died_url, died_seq = gf.redact_url(_state['page_url']), _state['seq']
     _state['producer_died'] = {'url': died_url, 'seq': died_seq,
                                'detail': detail, 'via': via}
     _state['last_error'] = f'GLAZYR_PRODUCER_DEAD: {detail}'
@@ -1429,7 +1429,8 @@ def glazyr_status() -> str:
             else:
                 lines.append(
                     f'command/state target: DESYNC (commands bound to '
-                    f'{bound.get("url")}, state shows {url})')
+                    f'{gf.redact_url(bound.get("url"))}, state shows '
+                    f'{gf.redact_url(url)})')
         if len(pages) > 1:
             lines.append('# note: multiple page targets open; commands '
                          'bind to the state channel\'s page.')
@@ -1580,12 +1581,22 @@ def _navigate_attempt(url, wait_s=45):
             return False
         time.sleep(0.25)
 
+_URL_IN_TEXT = re.compile(r'https?://[^\s\'")\]]+')
+
+def _scrub_urls(text):
+    """Free-form error text (CDP exception messages) can embed a URL.
+    Credential-named query values never leave the bridge in an error:
+    run every URL in the text through redact_url."""
+    if not text:
+        return text
+    return _URL_IN_TEXT.sub(lambda m: gf.redact_url(m.group(0)), text)
+
 def _nav_try(url, ref, wait_s=45):
     """One traced navigate attempt: (landed, error_text)."""
     try:
         return _navigate_attempt(url, wait_s=wait_s), None
     except Exception as e:
-        return False, f'{type(e).__name__}: {e}'
+        return False, _scrub_urls(f'{type(e).__name__}: {e}')
 
 @mcp.tool()
 def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> str:
@@ -1607,22 +1618,22 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
     landed, exc = _nav_try(url, ref)
     if not landed:
         _state['last_error'] = (
-            f'navigate to {url} unconfirmed (state still shows '
-            f'{_state["page_url"] or "(none)"}); relaunched the '
+            f'navigate to {gf.redact_url(url)} unconfirmed (state '
+            f'still shows {gf.redact_url(_state["page_url"]) or "(none)"}); relaunched the '
             f'browser and retried')
         # A landing not seen within the wait is concluded from a
         # timeout: inferred, every time (TRACE_FORMAT 5.4).
         _trace_outcome(ref, 'asserted' if exc else 'inferred',
                        status='error',
-                       error=exc or (f'navigate to {url} unconfirmed (state '
-                                     f'still shows '
-                                     f'{_state["page_url"] or "(none)"})'))
+                       error=exc or (f'navigate to {gf.redact_url(url)} '
+                                     f'unconfirmed (state still shows '
+                                     f'{gf.redact_url(_state["page_url"]) or "(none)"})'))
         rn = _trace_action('relaunch_browser', cause='bridge_recovery')
         try:
             _force_relaunch()
         except Exception as e:
             _trace_outcome(rn, 'asserted', status='error',
-                           error=f'{type(e).__name__}: {e}')
+                           error=_scrub_urls(f'{type(e).__name__}: {e}'))
             raise
         _trace_outcome(rn, 'asserted', status='ok')
         recovered = True
@@ -1630,12 +1641,13 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
         landed, exc = _nav_try(url, ref, wait_s=30)
         if not landed:
             _state['last_error'] = (
-                f'navigate to {url} failed after a browser relaunch; '
-                f'state shows {_state["page_url"] or "(none)"}')
-            msg = (f'Glazyr: navigation to {url} did not land. The '
-                   f'browser was relaunched and the navigation '
-                   f'retried, but the state channel still shows '
-                   f'{_state["page_url"] or "(no page)"}. Nothing '
+                f'navigate to {gf.redact_url(url)} failed after a '
+                f'browser relaunch; state shows '
+                f'{gf.redact_url(_state["page_url"]) or "(none)"}')
+            msg = (f'Glazyr: navigation to {gf.redact_url(url)} did '
+                   f'not land. The browser was relaunched and the '
+                   f'navigation retried, but the state channel still '
+                   f'shows {gf.redact_url(_state["page_url"]) or "(no page)"}. Nothing '
                    f'from the wrong page was served. Check '
                    f'glazyr_status and try again.')
             _trace_outcome(ref, 'asserted' if exc else 'inferred',
