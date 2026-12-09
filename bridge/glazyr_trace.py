@@ -521,6 +521,8 @@ def _outcome_str(o):
     oc = o.get('outcome', {})
     s = oc.get('status', '?')
     if oc.get('status') == 'error':
+        if oc.get('error_class'):
+            s += f' [{oc["error_class"]}]'
         s += f' error={oc.get("error", "")!r}'
     if 'navigated' in oc:
         s += f' navigated={json.dumps(oc["navigated"])}'
@@ -714,7 +716,7 @@ def resolve_scope(rep_sessions, requested, caller):
 
 def build_view(path, mode='summary', caller=None, session=None, url=None,
                since=None, limit=None, live_probe=None, count_tokens=None,
-               tokenizer='chars/4', writer_note=None):
+               tokenizer='chars/4', writer_note=None, kill_record=None):
     """Render one glazyr_trace response (body + footer) for a file."""
     count_tokens = count_tokens or (lambda s: max(1, len(s) // 4))
     sess_counts = collections.OrderedDict()
@@ -773,7 +775,11 @@ def build_view(path, mode='summary', caller=None, session=None, url=None,
                           token_detail=False, max_items=m))
     text = None
     for opts in steps:
-        body = renderer(model, rep, opts, live=live, scope_label=scope_label)
+        if mode == 'tail':
+            body = renderer(model, rep, opts, live=live, scope_label=scope_label,
+                            kill_record=kill_record)
+        else:
+            body = renderer(model, rep, opts, live=live, scope_label=scope_label)
         text = body + '\n' + _footer(model, rep, path, body, count_tokens,
                                      tokenizer, mode, writer_note)
         if count_tokens(text) <= budget:
@@ -952,12 +958,26 @@ def _recent_lines(model, opts):
     return out
 
 
-def _v_tail(model, rep, opts, live=None, scope_label=''):
+def _kill_record_lines(kill_record):
+    if not kill_record:
+        return []
+    status = 'confirmed' if kill_record.get('verified_dead') else 'UNCONFIRMED'
+    ts = kill_record.get('ts', 'unknown')
+    why = kill_record.get('reason', 'unknown')
+    pids = [p.get('pid') for p in (kill_record.get('killed_pids') or [])
+            + (kill_record.get('browser_pids') or []) if p.get('pid')]
+    still = kill_record.get('still_alive') or []
+    extra = f' still_alive={still}' if still else ''
+    return [f'kill_record: {status} (ts={ts}, reason={why}, pids={pids}{extra})']
+
+
+def _v_tail(model, rep, opts, live=None, scope_label='', kill_record=None):
     out = [f'# glazyr_trace tail · {scope_label}']
     out += _goal_lines(model)
     out += _interrupted_lines(model)
     out += _position_lines(model, opts)
     out += _live_lines(model, live)
+    out += _kill_record_lines(kill_record)
     out += _pending_lines(model, opts)
     out += _recent_lines(model, opts)
     return '\n'.join(out)
@@ -994,9 +1014,11 @@ def _v_failures(model, rep, opts, live=None, scope_label=''):
     for ev, before in shown:
         k = ev.get('kind')
         if k == 'action_outcome':
-            txt = (f'n={ev["n"]} action n={ev.get("ref")} failed '
+            oc = ev.get('outcome', {})
+            ec = f' [{oc["error_class"]}]' if oc.get('error_class') else ''
+            txt = (f'n={ev["n"]} action n={ev.get("ref")} failed{ec} '
                    f'({ev.get("provenance")}): '
-                   f'{ev.get("outcome", {}).get("error", "")}')
+                   f'{oc.get("error", "")}')
         elif k == 'state_read':
             txt = (f'n={ev["n"]} read failed ({ev.get("provenance")}): '
                    f'{ev.get("error", "")}')
@@ -1085,8 +1107,10 @@ def _v_since(model, rep, opts, live=None, scope_label=''):
             lines.append(f'  {_act_str(ev)} → '
                          f'{_outcome_str(model.outcomes.get(ev["n"]))}')
         elif kind == 'failure':
-            lines.append(f'  n={ev["n"]} FAILURE action n={ev.get("ref")}: '
-                         f'{ev.get("outcome", {}).get("error", "")}')
+            oc = ev.get('outcome', {})
+            ec = f' [{oc["error_class"]}]' if oc.get('error_class') else ''
+            lines.append(f'  n={ev["n"]} FAILURE action n={ev.get("ref")}{ec}: '
+                         f'{oc.get("error", "")}')
     cap = opts['max_items'] * 2
     if len(lines) > cap:
         keep = [l for l in lines if 'FAILURE' in l]

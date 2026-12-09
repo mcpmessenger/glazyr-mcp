@@ -212,6 +212,10 @@ or a resuming agent may perform it twice.
 | `value` | for `type` | The value to be typed — **unless** the field is credential-bearing, in which case `value` is omitted and `value_redacted: true` is written instead (§10). A redacted fill is replayable in position only, never in content. |
 | `provenance` | — | Always `asserted`: the emitter asserts it began this action against this target. Outcome claims live on the `action_outcome` event. |
 
+#### Receipt and approval-gate binding (normative guidance for consumers)
+
+`node_id` (`target.requested_id` / `target.id` under `id_scope: "dom_node_id"`) is **ephemeral across navigations and browser relaunches** — the same form field can receive different numeric node IDs within a single session (for example, `[24]`, `[23]`, `[109]`, `[190]`, and `[28]` across reloads and recoveries). Downstream consumers — including receipt systems (such as TrustMesh receipts), approval gates, and audit verifiers — **must bind an action to URL + `seq` (and `epoch` when present) + field `name`/`label` (from `target.sig` and `target.desc`), never to `node_id` alone.**
+
 An `action` with no following `action_outcome` is **interrupted**: the
 action was begun, its effect is unknown, and a resuming agent must
 treat non-idempotent effects (submits, posts, payments) as possibly
@@ -228,7 +232,7 @@ The outcome of an earlier `action`.
 | Field | Required | Meaning |
 |---|---|---|
 | `ref` | yes | The `n` of the `action` event this completes. |
-| `outcome` | yes | `{"status": "ok" \| "error", ...}`. On success, where knowable: `navigated` (`true` \| `false` \| `"unknown"`), `method` (`mouse` \| `dom_click` \| `form_submit` — how the action was actually effected, when the stack has a fallback chain), `new_url`, `new_doc_key`, `new_state`. On failure: `error`, the error text **verbatim**. |
+| `outcome` | yes | `{"status": "ok" \| "error", ...}`. On success, where knowable: `navigated` (`true` \| `false` \| `"unknown"`), `method` (`mouse` \| `dom_click` \| `form_submit` — how the action was actually effected, when the stack has a fallback chain), `new_url`, `new_doc_key`, `new_state`. On failure: `error`, the error text **verbatim**, and `error_class`, a one-word failure category (e.g. `stale_node`, `not_visible`, `click_intercepted`, `navigation_failed`, `scheme_rejected`, `producer_dead`, `no_geometry`, `cdp_error`) so failures are diagnosable from the receipt alone. |
 | `provenance` | yes | The provenance of the outcome's claims (below). |
 
 Outcome honesty rules:

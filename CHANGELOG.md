@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.3.5 - unreleased
+## 0.3.6 - unreleased (branch 0.3.6)
+
+Bridge + launcher release; the browser bundle (v0.3.0) is unchanged.
+
+- **Scheme rejection (#6):** `glazyr_navigate` validates URL schemes before any browser launch/relaunch (`http://`, `https://`, and `about:blank` only). Disallowed schemes (`view-source:`, `javascript:`, `file:`, etc.) fail in <1 s with `GLAZYR_SCHEME_REJECTED` (`error_class: "scheme_rejected"`).
+- **Form semantics (#7, #9):** `form` nodes always emit the absolute `action` URL in every read mode (`peek`, `peek_raw`, `peek_subtree`, `find`) and surface `method` (`GET`/`POST`). Form controls surface validation attributes (`required`, `maxlength`, `pattern`).
+- **`glazyr_find` ancestors (#8):** `ROOT` and `CONTAINER` ancestors are no longer returned as matches or counted; `find` returns deepest matching nodes and resolves form fields by their associated labels.
+- **Trace receipt-binding note (#10):** `TRACE_FORMAT.md` documents that `node_id` is ephemeral across navigations/relaunches and downstream consumers must bind to URL + `seq` + field `name`/`label`, never `node_id` alone.
+- **Error classes in Trace outcomes (#2):** Every failed `action_outcome` carries a one-word `error_class` (`stale_node`, `not_visible`, `click_intercepted`, `navigation_failed`, `scheme_rejected`, `producer_dead`, `no_geometry`, `cdp_error`, `relaunch_failed`).
+- **Click recovery (#1):** On a stale/detached-node click failure, `glazyr_click` re-peeks once, re-matches by role/text/label/href, and retries once before surfacing the classified error.
+- **Verifiable kill record (#3):** The launcher writes an atomic `kill_record.json` (confirming resident + browser death) on reclaim, `--kill`, and private-mode shutdown, and both launcher startup and `glazyr_trace(mode="tail")` verify it before resuming.
+- **Configurable debug port (#4):** Settable via `GLAZYR_CDP_PORT` (or `GLAZYR_DEBUG_PORT`), defaulting to `9224`. Shared-memory discovery, browser kill scans, and resident rendezvous files are port-scoped so multiple instances run independently on one machine.
+- **Browser bundle checksum verification (#5):** `launcher.js` verifies the downloaded bundle tarball and installed `headless_shell` binary against their pinned SHA-256 hashes and fails loudly on mismatch.
+
+
+## 0.3.5
 
 Bridge only; the browser bundle is unchanged.
 
