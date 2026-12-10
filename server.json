@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://glazyr.com",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@glazyr/mcp",
-      "version": "0.3.5",
+      "version": "0.3.6",
       "transport": {
         "type": "stdio"
       },
