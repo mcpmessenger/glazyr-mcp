@@ -56,8 +56,13 @@ Full report, method notes, and the driver scripts for all four stacks:
 
 ## Install
 
-Add to your MCP client config (Claude Code, Claude Desktop, Cursor,
-Antigravity, any MCP client):
+First run downloads the browser bundle (~106 MB) and creates a Python
+environment under `~/.glazyr` — expect a minute or two. After that,
+startup is silent and the browser launches and manages itself.
+
+### Linux / WSL2
+
+Use this JSON block in your client's config file:
 
 ```json
 {
@@ -70,11 +75,25 @@ Antigravity, any MCP client):
 }
 ```
 
-First run downloads the browser bundle (~106 MB) and creates a Python
-environment under `~/.glazyr` — expect a minute or two. After that,
-startup is silent and the browser launches and manages itself.
+Exact config file locations by client:
 
-**Windows:** run Glazyr inside WSL2 and point your client at it:
+- **Antigravity:** global config is `~/.gemini/config/mcp_config.json`, and a workspace `.mcp.json` is project-scoped.
+- **Claude Code:** `~/.claude.json` (global) or `.mcp.json` (project-scoped).
+- **Claude Desktop:** `~/.config/Claude/claude_desktop_config.json`.
+- **Cursor:** `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project-scoped).
+- **Codex:** `~/.codex/config.toml` (global) or `.codex/config.toml` (project-scoped):
+
+```toml
+[mcp_servers.glazyr]
+command = "npx"
+args = ["-y", "@glazyr/mcp"]
+```
+
+### Windows (via WSL2)
+
+On Windows, bare `npx` exits on `win32` by design — run Glazyr inside
+WSL2 and configure your Windows MCP client using the `wsl.exe` form
+(adjust the distro name and user to yours):
 
 ```json
 {
@@ -87,7 +106,19 @@ startup is silent and the browser launches and manages itself.
 }
 ```
 
-(adjust the distro name and user to yours).
+Exact Windows config file locations (using the `wsl.exe` entry above):
+
+- **Antigravity:** global config is `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_config.json`), and a workspace `.mcp.json` is project-scoped.
+- **Claude Code:** `%USERPROFILE%\.claude.json` (global) or `.mcp.json` (project-scoped).
+- **Claude Desktop:** `%APPDATA%\Claude\claude_desktop_config.json`.
+- **Cursor:** `%USERPROFILE%\.cursor\mcp.json` (global) or `.cursor\mcp.json` (project-scoped).
+- **Codex:** `%USERPROFILE%\.codex\config.toml` (global) or `.codex\config.toml` (project-scoped):
+
+```toml
+[mcp_servers.glazyr]
+command = "wsl.exe"
+args = ["-d", "Ubuntu", "-u", "root", "--", "npx", "-y", "@glazyr/mcp"]
+```
 
 ## Requirements
 

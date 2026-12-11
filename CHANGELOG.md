@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.7 - unreleased (branch 0.3.7)
+
+Bridge, launcher, and docs fix pass; the browser bundle (v0.3.0) is unchanged.
+
+- **Click settle + no-change stub + delta-peek (amended Dec 10, 2026 — Amendment v2):** Actions that serve full page state (`click`, `navigate(full=True)`, `scroll` on change) wait for `document.readyState === 'complete'` AND `seq` quiet for 800 ms (max 2,500 ms; on expiry, append `note: state may still be settling` and omit stub recording). `glazyr_peek` compares against the session's last-served state for the same `doc_key`: identical `state_hash` returns a `"no change since seq N"` stub; same-doc changed `state_hash` with ≤ 10% changed nodes (added + removed + modified) serves a subtree-granularity delta (`delta since seq N — pass force=true for the full page.`) updating the session's last-served hash/seq; > 10% changed nodes, `doc_key` changes, or `force=true` serve the full page (`peek_raw` and `peek_subtree` unchanged).
+- **Version visibility:** `glazyr_status` reports `version: <package.json version>` read at runtime, and MCP `initialize` `serverInfo.version` reports the same package version.
+- **Error hygiene in status:** `last_error` clears after the next successful read; `kill_record` and `producer_died` render only with timestamp + age and explicit `historical` labeling, separated from current producer state (and move to a single trailing `history:` line when from a prior bridge epoch).
+- **Cross-instance browser kill guard:** Before stopping a browser judged "stale or unreachable", `launcher.js` probes CDP and checks whether its owning bridge is alive; if alive and CDP answers, it takes an alternate port instead of killing.
+- **Type re-render hint:** `glazyr_type` detects material state advances (`seq` jump or form subtree re-render) and appends a note advising callers to re-find before clicking.
+- **Install docs:** `README.md` documents exact per-client config file paths (including Antigravity global `~/.gemini/config/mcp_config.json` and workspace `.mcp.json`) and Windows `wsl.exe` entries.
+
 ## 0.3.6 - unreleased (branch 0.3.6)
 
 Bridge + launcher release; the browser bundle (v0.3.0) is unchanged.

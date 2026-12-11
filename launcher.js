@@ -65,15 +65,26 @@ function parseCdpPort() {
   return port;
 }
 
-const CDP_PORT = parseCdpPort();
-const PORT_SUFFIX = CDP_PORT === 9224 ? '' : `-${CDP_PORT}`;
+const EXPLICIT_CDP_PORT = Boolean(process.env.GLAZYR_CDP_PORT || process.env.GLAZYR_DEBUG_PORT);
+let CDP_PORT = parseCdpPort();
+let PORT_SUFFIX = '';
+let RES_SOCK = '';
+let RES_JSON = '';
+let RES_HB = '';
+let RES_LOG = '';
+let KILL_RECORD = '';
 
-// Resident bridge rendezvous (all under HOME; port-suffixed when non-default).
-const RES_SOCK = path.join(HOME, `resident${PORT_SUFFIX}.sock`);
-const RES_JSON = path.join(HOME, `resident${PORT_SUFFIX}.json`);
-const RES_HB = path.join(HOME, `resident${PORT_SUFFIX}.heartbeat`);
-const RES_LOG = path.join(HOME, `resident${PORT_SUFFIX}.log`);
-const KILL_RECORD = path.join(HOME, `kill_record${PORT_SUFFIX}.json`);
+function setCdpPort(port) {
+  CDP_PORT = port;
+  PORT_SUFFIX = CDP_PORT === 9224 ? '' : `-${CDP_PORT}`;
+  // Resident bridge rendezvous (all under HOME; port-suffixed when non-default).
+  RES_SOCK = path.join(HOME, `resident${PORT_SUFFIX}.sock`);
+  RES_JSON = path.join(HOME, `resident${PORT_SUFFIX}.json`);
+  RES_HB = path.join(HOME, `resident${PORT_SUFFIX}.heartbeat`);
+  RES_LOG = path.join(HOME, `resident${PORT_SUFFIX}.log`);
+  KILL_RECORD = path.join(HOME, `kill_record${PORT_SUFFIX}.json`);
+}
+setCdpPort(CDP_PORT);
 const RESIDENT_OFF = ['0', 'off', 'false', 'no'].includes(
   (process.env.GLAZYR_RESIDENT || '').toLowerCase());
 const HB_MAX_AGE_MS = 20000;      // resident touches heartbeat every 5s
@@ -534,6 +545,95 @@ async function stopPid(pid, why, role = 'resident') {
   return { pid, epoch, role, signal, confirmed_dead: !pidAlive(pid) };
 }
 
+function probeCdp(port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const req = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: timeoutMs }, (res) => {
+      res.resume();
+      done(res.statusCode >= 200 && res.statusCode < 300);
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch {} done(false); });
+    req.on('error', () => done(false));
+  });
+}
+
+function portOwnerBridges(port) {
+  const owners = new Set();
+  let pids = [];
+  try { pids = fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p)); } catch { return []; }
+  for (const p of pids) {
+    const pid = parseInt(p, 10);
+    if (pid === process.pid || !pidAlive(pid) || !pidIsBridge(pid)) continue;
+    try {
+      const env = fs.readFileSync(`/proc/${p}/environ`, 'utf8').split('\0');
+      const get = (k) => { const e = env.find((x) => x.startsWith(k + '=')); return e ? e.slice(k.length + 1) : null; };
+      const procPort = parseInt(get('GLAZYR_CDP_PORT') || get('GLAZYR_DEBUG_PORT') || '9224', 10);
+      if (procPort === port) owners.add(pid);
+    } catch {}
+  }
+  for (const bpid of browserPidsForPort(port)) {
+    try {
+      const stat = fs.readFileSync(`/proc/${bpid}/stat`, 'utf8');
+      const ppid = parseInt(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1], 10);
+      if (ppid && pidAlive(ppid) && pidIsBridge(ppid)) owners.add(ppid);
+    } catch {}
+  }
+  return [...owners];
+}
+
+function tcpPortInUse(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(true));
+    srv.once('listening', () => { srv.close(() => resolve(false)); });
+    srv.listen(port, '127.0.0.1');
+  });
+}
+
+async function findFreeCdpPort(startPort = 9225) {
+  for (let p = startPort; p < startPort + 200 && p <= 65535; p++) {
+    if (browserPidsForPort(p).length > 0) continue;
+    if (portOwnerBridges(p).length > 0) continue;
+    if (await probeCdp(p, 250)) continue;
+    if (await tcpPortInUse(p)) continue;
+    return p;
+  }
+  return startPort;
+}
+
+async function discoverExistingPortInHome() {
+  if (EXPLICIT_CDP_PORT) return false;
+  let files = [];
+  try { files = fs.readdirSync(HOME); } catch { return false; }
+  const savedPort = CDP_PORT;
+  for (const f of files) {
+    const m = /^resident-(\d+)\.json$/.exec(f);
+    if (!m) continue;
+    const p = parseInt(m[1], 10);
+    if (!Number.isInteger(p) || p === savedPort) continue;
+    setCdpPort(p);
+    const st = await residentStatus();
+    if (st.state === 'healthy') return true;
+  }
+  setCdpPort(savedPort);
+  return false;
+}
+
+async function ensurePortSafeOrSwitch() {
+  const remainingBrowsers = browserPidsForPort(CDP_PORT);
+  const owners = portOwnerBridges(CDP_PORT);
+  if (!remainingBrowsers.length && !owners.length) return false;
+  const cdpUp = await probeCdp(CDP_PORT, 800);
+  if (owners.length > 0 && (cdpUp || !remainingBrowsers.length)) {
+    const alt = await findFreeCdpPort(CDP_PORT === 9224 ? 9225 : CDP_PORT + 1);
+    log(`CDP port ${CDP_PORT} is owned by live bridge pid ${owners[0]}${cdpUp ? ' and CDP answers' : ''}; taking alternate port ${alt} instead of killing`);
+    setCdpPort(alt);
+    return true;
+  }
+  return false;
+}
+
 async function reclaimResident(status, ignoreAge = false) {
   const info = readResident();
   const why = (status && status.reason) || (status && status.state === 'mismatch'
@@ -544,7 +644,27 @@ async function reclaimResident(status, ignoreAge = false) {
     const rec = await stopPid(pid, why, 'resident');
     if (rec) killedPids.push(rec);
   }
-  // Confirm any surviving browser processes on this port are stopped too
+  // v0.3.7 (Item 4): before stopping a browser judged "stale or unreachable",
+  // probe its CDP endpoint AND check whether an owning bridge is alive.
+  // If owner is alive and CDP answers, do NOT kill — take an alternate port.
+  const remainingBrowsers = browserPidsForPort(CDP_PORT);
+  const owners = portOwnerBridges(CDP_PORT);
+  if (remainingBrowsers.length > 0 || owners.length > 0) {
+    const cdpUp = await probeCdp(CDP_PORT, 800);
+    if (owners.length > 0 && (cdpUp || !remainingBrowsers.length)) {
+      if (!ignoreAge) {
+        const alt = await findFreeCdpPort(CDP_PORT === 9224 ? 9225 : CDP_PORT + 1);
+        log(`CDP port ${CDP_PORT} is owned by live bridge pid ${owners[0]}${cdpUp ? ' and CDP answers' : ''}; taking alternate port ${alt} instead of killing`);
+        setCdpPort(alt);
+        return null;
+      }
+      for (const f of [RES_SOCK, RES_JSON, RES_HB]) {
+        try { fs.unlinkSync(f); } catch {}
+      }
+      return killedPids.length ? writeKillRecord(why, killedPids, []) : null;
+    }
+  }
+  // Confirm any surviving browser processes on this port are stopped when owner is dead or CDP is unreachable
   const browserPids = [];
   for (const bpid of browserPidsForPort(CDP_PORT)) {
     const rec = await stopPid(bpid, why, 'browser');
@@ -573,8 +693,10 @@ async function startResident() {
       const role = pidIsBrowser(pid) ? 'browser' : 'resident';
       await stopPid(pid, 'confirm prior kill before resume', role);
     }
-    const stillB = browserPidsForPort(CDP_PORT);
-    for (const bpid of stillB) await stopPid(bpid, 'confirm prior kill before resume', 'browser');
+    if (!(portOwnerBridges(CDP_PORT).length > 0 && await probeCdp(CDP_PORT, 800))) {
+      const stillB = browserPidsForPort(CDP_PORT);
+      for (const bpid of stillB) await stopPid(bpid, 'confirm prior kill before resume', 'browser');
+    }
     writeKillRecord('confirmed_before_resume',
       (kr.killed_pids || []).map((x) => ({ ...x, confirmed_dead: !pidAlive(x.pid) })),
       (kr.browser_pids || []).map((x) => ({ ...x, confirmed_dead: !pidAlive(x.pid) })));
@@ -624,6 +746,9 @@ function attachRelay() {
 
 async function runResident() {
   let status = await residentStatus();
+  if (status.state === 'down' && await discoverExistingPortInHome()) {
+    status = await residentStatus();
+  }
   if (status.state === 'healthy') {
     const code = await attachRelay();
     if (code === 0) return true;
@@ -639,7 +764,8 @@ async function runResident() {
   return code === 0;
 }
 
-function runPrivate() {
+async function runPrivate() {
+  await ensurePortSafeOrSwitch();
   return new Promise((resolve) => {
     const child = spawn(VENV_PY, [BRIDGE], {
       stdio: 'inherit',
@@ -668,9 +794,11 @@ function runPrivate() {
                           confirmed_dead: !pidAlive(child.pid) });
       }
       const browserPids = [];
-      for (const bpid of browserPidsForPort(CDP_PORT)) {
-        const rec = await stopPid(bpid, `private launcher ${sig}`, 'browser');
-        if (rec) browserPids.push(rec);
+      if (!(portOwnerBridges(CDP_PORT).length > 0 && await probeCdp(CDP_PORT, 800))) {
+        for (const bpid of browserPidsForPort(CDP_PORT)) {
+          const rec = await stopPid(bpid, `private launcher ${sig}`, 'browser');
+          if (rec) browserPids.push(rec);
+        }
       }
       writeKillRecord(`launcher_${sig.toLowerCase()}`, killedPids, browserPids);
       resolve(128 + (sig === 'SIGINT' ? 2 : 15));
@@ -691,6 +819,7 @@ async function main() {
   checkPlatform();
   // v0.3.6 (#3): explicit kill command for resume/lifecycle workflows
   if (process.argv.includes('--kill')) {
+    await discoverExistingPortInHome();
     const rec = await reclaimResident({ state: 'down', reason: 'launcher_kill' }, true);
     const verified = readAndVerifyKillRecord();
     const ok = Boolean(verified && verified.verified_dead);

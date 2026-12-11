@@ -314,7 +314,7 @@ class BridgeFixes(unittest.TestCase):
 
     def test_tokenizer_recorded(self):
         self.assertIn(self.gm.TOKENIZER, ('cl100k', 'chars/4'))
-        self.assertEqual(self.gm.VERSION, '0.3.6')
+        self.assertEqual(self.gm.VERSION, '0.3.7')
 
 
 if __name__ == '__main__':

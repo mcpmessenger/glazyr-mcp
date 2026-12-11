@@ -65,9 +65,16 @@ Runs inside WSL on the workstation, next to the browser. The client
 import contextvars, fcntl, hashlib, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.request
 from urllib.parse import urlparse
 
-# The bridge's own version - the single source for trace emitter
-# identity (v0.3.4; before, it lived only in the docstring).
-VERSION = '0.3.6'
+def _package_version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               '..', 'package.json'), encoding='utf-8') as f:
+            return str(json.load(f).get('version', 'unknown'))
+    except Exception:
+        return 'unknown'
+
+# The bridge's own version - read from package.json at runtime (v0.3.7).
+VERSION = _package_version()
 
 # FastMCP's settings read .env from the CWD; pin CWD to the bridge dir so
 # any client's working directory can't break startup.
@@ -110,6 +117,7 @@ USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36')
 
 mcp = FastMCP("glazyr")
+mcp._mcp_server.version = _package_version()
 
 _state = {
     'browser': None,      # subprocess.Popen
@@ -125,6 +133,7 @@ _state = {
     'overlay': {},        # dom_id -> {kind: annotation} bridge-asserted actions
     'overlay_version': 0,
     'last_served': None,  # (seq, level, overlay_version) of last full peek
+    'session_last_served': {},  # v0.3.7: session -> {doc_key, state_hash, seq, level, overlay_version}
     'doc_key': None,      # main_frame_data.document_identifier of current state
     'page_url': '',
     'page_title': '',
@@ -324,6 +333,49 @@ def wait_for_new_seq(old_seq, timeout=20):
     refresh_apc()
     return False
 
+def _doc_ready_complete():
+    """True iff document.readyState === 'complete' over CDP."""
+    try:
+        r = cdp('Runtime.evaluate', {
+            'expression': 'document.readyState',
+            'returnByValue': True,
+        })
+        return (r.get('result') or {}).get('value') == 'complete'
+    except Exception:
+        return False
+
+
+def _wait_for_settle(quiet_ms=800, max_wait_ms=2500):
+    """Poll until BOTH hold: document.readyState === 'complete' AND seq
+    has not advanced for quiet_ms (max max_wait_ms). Refresh _state and
+    return True if settled within max_wait_ms, False if max expired (v0.3.7)."""
+    last_seq, _ = read_payload()
+    if not last_seq:
+        last_seq = _state['seq']
+    now = time.monotonic()
+    last_change = now
+    deadline = now + (max_wait_ms / 1000.0)
+    quiet_s = quiet_ms / 1000.0
+    settled = False
+    while True:
+        now = time.monotonic()
+        if (now - last_change) >= quiet_s and _doc_ready_complete():
+            seq_recheck, _ = read_payload()
+            if not seq_recheck or seq_recheck == last_seq:
+                settled = True
+                break
+            last_seq = seq_recheck
+            last_change = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(0.08, max(0.005, deadline - now)))
+        seq, _ = read_payload()
+        if seq and seq != last_seq:
+            last_seq = seq
+            last_change = time.monotonic()
+    refresh_apc()
+    return settled
+
 # ---------- producer liveness (v0.3.2) ----------
 def _pid_alive(pid):
     """True if pid exists and is not a zombie."""
@@ -464,8 +516,13 @@ def _drop_dead_state(detail, via):
     trace freshness dead + invalidation{producer_dead}. Returns the
     explicit error for the caller. Never relaunches by itself."""
     died_url, died_seq = gf.redact_url(_state['page_url']), _state['seq']
-    _state['producer_died'] = {'url': died_url, 'seq': died_seq,
-                               'detail': detail, 'via': via}
+    _state['producer_died'] = {
+        'url': died_url, 'seq': died_seq,
+        'detail': detail, 'via': via,
+        'ts': gt.now_ts() if gt is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'at': time.time(),
+        'bridge_epoch': _BRIDGE_INFO['epoch'],
+    }
     _state['last_error'] = f'GLAZYR_PRODUCER_DEAD: {detail}'
     _trace_health({'status': 'dead', 'via': via, 'detail': detail})
     _state['apc'] = None
@@ -476,6 +533,7 @@ def _drop_dead_state(detail, via):
     _state['page_url'] = ''
     _state['page_title'] = ''
     _state['last_served'] = None
+    _state['session_last_served'].clear()
     _state['probe_cache'] = (0.0, None)
     _state['epoch'] = None
     _state['overlay'] = {}
@@ -656,6 +714,8 @@ def _epoch_of(pid):
         return f'{pid}.{start}'
     except Exception:
         return None
+
+_BRIDGE_INFO = {'started_at': time.time(), 'epoch': _epoch_of(os.getpid())}
 
 
 def _doc_key_str(dk):
@@ -1042,10 +1102,39 @@ def _read_kill_record():
     return rec
 
 
+def _other_bridge_owns_port():
+    """True if another live glazyr_mcp process owns CDP_PORT and CDP answers."""
+    my_pid = os.getpid()
+    owners = []
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
+            continue
+        pid = int(p)
+        if pid == my_pid or not _pid_alive(pid):
+            continue
+        args = _cmdline_args(pid)
+        if not any('glazyr_mcp' in a for a in args):
+            continue
+        try:
+            env = open(f'/proc/{pid}/environ', 'rb').read().split(b'\x00')
+            port = 9224
+            for item in env:
+                if item.startswith(b'GLAZYR_CDP_PORT=') or item.startswith(b'GLAZYR_DEBUG_PORT='):
+                    port = int(item.split(b'=', 1)[1].decode('utf-8', 'ignore').strip())
+                    break
+            if port == CDP_PORT:
+                owners.append(pid)
+        except Exception:
+            continue
+    return bool(owners) and bool(_cdp_targets())
+
 def _kill_shells(reason=None):
     # v0.3.2: kill by exact PID from a /proc scan (no pkill -f pattern
     # matching - the pattern can hit unrelated processes, and house
     # discipline is PID-only). v0.3.6 (#4): scoped strictly to CDP_PORT.
+    # v0.3.7: never kill another live bridge's browser when CDP answers.
+    if _state.get('browser') is None and _other_bridge_owns_port():
+        return
     victims = _shell_pids()
     for pid in victims:
         try:
@@ -1291,7 +1380,251 @@ def _footer(toks, read_ms, level):
     return (f'# glazyr seq={_state["seq"]} level={level} read_ms={read_ms} '
             f'tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}')
 
-def do_peek(level='standard', force=False):
+
+# ---------- delta-peek diffing (v0.3.7 Amendment v2) ----------
+def _node_own_sig(node):
+    """Canonical node signature independent of children for subtree diffing."""
+    a = node.content_attributes
+    t = T.get(a.attribute_type, '?')
+    sig = {'t': t}
+    lbl = (a.label or '').strip()
+    if lbl:
+        sig['l'] = lbl
+    if t == 'TEXT':
+        sig['x'] = a.text_data.text_content or ''
+    elif t == 'ANCHOR':
+        sig['h'] = a.anchor_data.url or ''
+    elif t == 'FORM':
+        sig['a'] = a.form_data.action_url or ''
+    elif t == 'FORM_CONTROL':
+        fc = a.form_control_data
+        val = '<redacted>' if gf.is_credential_control(fc) else (fc.field_value or '')
+        sig['fc'] = [
+            fc.field_name or '',
+            cq.FormControlType.Name(fc.form_control_type),
+            bool(fc.is_checked),
+            bool(fc.is_required),
+            val,
+        ]
+    elif t == 'IMAGE':
+        sig['c'] = a.image_data.image_caption or ''
+    return sig
+
+
+def _index_apc_tree(apc):
+    """Build a lightweight Python index tree with hashes + node counts."""
+    if apc is None:
+        return None
+
+    def walk(n):
+        a = n.content_attributes
+        did = a.common_ancestor_dom_node_id
+        t = T.get(a.attribute_type, '?')
+        lbl = (a.label or '').strip()
+        own_raw = json.dumps(_node_own_sig(n), sort_keys=True, ensure_ascii=False)
+        own_h = hashlib.sha256(own_raw.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
+        h = hashlib.sha256()
+        h.update(own_h.encode())
+        cnt = 1
+        children = []
+        for c in n.children_nodes:
+            ch = walk(c)
+            h.update(ch['sub'].encode())
+            cnt += ch['count']
+            children.append(ch)
+        return {'node': n, 'did': did, 't': t, 'label': lbl, 'own': own_h,
+                'sub': h.hexdigest()[:16], 'count': cnt, 'children': children}
+
+    return walk(apc.root_node)
+
+
+def _node_brief(node):
+    """Human-readable label for a node in delta summaries and removal lines."""
+    a = node.content_attributes
+    did = a.common_ancestor_dom_node_id
+    t = T.get(a.attribute_type, '?')
+    lbl = (a.label or '').strip()
+    txt = ' '.join((gf.node_text(node) or gf.subtree_text(node, 60)).split())[:60]
+    prefix = f'[{did}] ' if did else ''
+    tlow = t.lower()
+    if t == 'ANCHOR':
+        href = a.anchor_data.url or ''
+        return f"{prefix}link {txt!r}" + (f" -> {href[:60]}" if href else "")
+    if t == 'FORM_CONTROL':
+        name = a.form_control_data.field_name or ''
+        return f"{prefix}input {name or lbl or txt!r}"
+    if lbl:
+        return f"{prefix}{tlow} {lbl!r}"
+    if txt:
+        return f"{prefix}{tlow} {txt!r}"
+    return f"{prefix}{tlow}"
+
+
+def _diff_apc_subtrees(old_apc, new_apc):
+    """Diff old_apc vs new_apc at subtree granularity.
+    Returns (added_nodes, modified_nodes, removed_nodes, counts, containers)
+    where added_nodes/modified_nodes are lists of (container_desc, new_node)
+    and removed_nodes is list of (container_desc, old_node)."""
+    oroot = _index_apc_tree(old_apc)
+    nroot = _index_apc_tree(new_apc)
+    added = []
+    modified = []
+    removed = []
+    counts = {'added': 0, 'removed': 0, 'modified': 0, 'total': nroot['count']}
+    containers = []
+
+    def note_container(desc):
+        if desc and desc not in containers:
+            containers.append(desc)
+
+    def rec(ore, nre, parent_desc):
+        if ore['sub'] == nre['sub']:
+            return
+        nn = nre['node']
+        cur_desc = parent_desc
+        if nre['t'] != 'ROOT':
+            if nre['label'] or nre['t'] in ('FORM', 'HEADING'):
+                cur_desc = _node_brief(nn)
+            elif not cur_desc:
+                cur_desc = _node_brief(nn)
+
+        # Atomic / leaf / merged-without-controls nodes: treat as single modified unit
+        is_atomic = nre['t'] in ('TEXT', 'ANCHOR', 'FORM_CONTROL', 'HEADING', 'IMAGE')
+        if not is_atomic and nre['t'] in gf.MERGE_TYPES and not gf.subtree_has(nn, {'FORM_CONTROL', 'ANCHOR'}):
+            is_atomic = True
+        if is_atomic or (not ore['children'] and not nre['children']):
+            counts['modified'] += 1
+            modified.append((cur_desc or 'root', nn))
+            note_container(cur_desc or 'root')
+            return
+
+        old_ch = ore['children']
+        new_ch = nre['children']
+        matched_o = set()
+        matched_n = set()
+        pairs = []
+
+        # Pass 1: match by unique non-zero DOM node id
+        o_by_did = {}
+        for idx, oc in enumerate(old_ch):
+            d = oc['did']
+            if d:
+                o_by_did.setdefault(d, []).append(idx)
+        for j, nc in enumerate(new_ch):
+            d = nc['did']
+            if d and len(o_by_did.get(d, [])) == 1:
+                i = o_by_did[d][0]
+                if i not in matched_o:
+                    matched_o.add(i)
+                    matched_n.add(j)
+                    pairs.append((i, j))
+
+        # Pass 2: match remaining by exact subtree_hash (in order)
+        o_by_sub = {}
+        for i, oc in enumerate(old_ch):
+            if i not in matched_o:
+                o_by_sub.setdefault(oc['sub'], []).append(i)
+        for j, nc in enumerate(new_ch):
+            if j in matched_n:
+                continue
+            cand = o_by_sub.get(nc['sub'])
+            if cand:
+                i = cand.pop(0)
+                matched_o.add(i)
+                matched_n.add(j)
+                pairs.append((i, j))
+
+        # Pass 3: match remaining structural containers by (tname, label) or unique structural type
+        o_by_lbl = {}
+        for i, oc in enumerate(old_ch):
+            if i in matched_o:
+                continue
+            if oc['t'] in ('ROOT', 'CONTAINER', 'FORM', 'LIST', 'TABLE', 'PARAGRAPH', 'LIST_ITEM', 'TABLE_ROW', 'TABLE_CELL'):
+                o_by_lbl.setdefault((oc['t'], oc['label']), []).append(i)
+        for j, nc in enumerate(new_ch):
+            if j in matched_n:
+                continue
+            if nc['t'] in ('ROOT', 'CONTAINER', 'FORM', 'LIST', 'TABLE', 'PARAGRAPH', 'LIST_ITEM', 'TABLE_ROW', 'TABLE_CELL'):
+                cand = o_by_lbl.get((nc['t'], nc['label']))
+                if cand and (nc['label'] or len(cand) == 1):
+                    i = cand.pop(0)
+                    matched_o.add(i)
+                    matched_n.add(j)
+                    pairs.append((i, j))
+
+        # Account for removed and added child subtrees
+        for i, oc in enumerate(old_ch):
+            if i not in matched_o:
+                counts['removed'] += oc['count']
+                removed.append((cur_desc or 'root', oc['node']))
+                note_container(cur_desc or 'root')
+        for j, nc in enumerate(new_ch):
+            if j not in matched_n:
+                counts['added'] += nc['count']
+                c_desc = _node_brief(nc['node']) if (nc['label'] or nc['t'] in ('FORM', 'CONTAINER')) else (cur_desc or 'root')
+                added.append((c_desc, nc['node']))
+                note_container(c_desc)
+
+        if ore['own'] != nre['own'] and not any(old_ch[i]['sub'] != new_ch[j]['sub'] for i, j in pairs) and not added and not removed:
+            counts['modified'] += 1
+            modified.append((cur_desc or 'root', nn))
+            note_container(cur_desc or 'root')
+
+        for i, j in sorted(pairs, key=lambda p: p[1]):
+            rec(old_ch[i], new_ch[j], cur_desc)
+
+    rec(oroot, nroot, 'root')
+    return added, modified, removed, counts, containers
+
+
+def _build_delta_peek(sess_last, level, overlay, form_meta):
+    """Try building a delta-peek response against sess_last['apc'].
+    Returns (text, delta_meta) or (None, None) if full peek is required."""
+    old_apc = sess_last.get('apc')
+    new_apc = _state.get('apc')
+    if old_apc is None or new_apc is None:
+        return None, None
+    added, modified, removed, counts, containers = _diff_apc_subtrees(old_apc, new_apc)
+    changed = counts['added'] + counts['removed'] + counts['modified']
+    total = counts['total']
+    if changed == 0:
+        return None, None
+    if total <= 0 or changed > 0.10 * total:
+        return None, None
+
+    since_seq = sess_last['seq']
+    lines = []
+    hdr = _header()
+    if hdr:
+        lines.append(hdr)
+    cont_str = ', '.join(containers[:5]) if containers else 'root'
+    if len(containers) > 5:
+        cont_str += f', +{len(containers) - 5} more'
+    pct = round(100.0 * changed / total, 1)
+    lines.append(
+        f'# delta seq={_state["seq"]} (since seq {since_seq}): '
+        f'+{counts["added"]} added, -{counts["removed"]} removed, '
+        f'~{counts["modified"]} modified ({changed}/{total} nodes, {pct}%) '
+        f'in: {cont_str}'
+    )
+
+    f = gf.Filter(new_apc, level, overlay, form_meta=form_meta)
+    for _cdesc, node in added + modified:
+        did = node.content_attributes.common_ancestor_dom_node_id
+        hint = (f.control_labels.get(did)
+                if T.get(node.content_attributes.attribute_type) == 'FORM_CONTROL'
+                else None)
+        f.rec(node, 0, label_hint=hint)
+    if f.lines:
+        lines.extend(f.lines)
+
+    for _cdesc, old_node in removed:
+        lines.append(f'- removed: {_node_brief(old_node)}')
+
+    lines.append(f'delta since seq {since_seq} — pass force=true for the full page.')
+    return '\n'.join(lines), counts
+
+def do_peek(level='standard', force=False, record_stub=True):
     ensure_browser()
     if not refresh_apc():
         msg = 'Glazyr: no page state yet. Navigate somewhere first.'
@@ -1302,18 +1635,62 @@ def do_peek(level='standard', force=False):
         _trace_read(level=level, error=err,
                     provenance=_guard_error_provenance())
         return err
+    sid = _cur_session()
+    hashes, _ = _state_digests()
+    state_hash = hashes['state'] if hashes else None
+    sess_last = _state['session_last_served'].get(sid)
     key = (_state['seq'], level, _state['overlay_version'])
-    if not force and level != 'none' and _state['last_served'] == key:
-        stub = (_header() +
-                f'\n# unchanged seq={_state["seq"]} level={level}: state is '
-                f'identical to the previous read. Pass force=true to resend.')
+    same_doc = (sess_last is not None and sess_last.get('doc_key') == _state['doc_key'])
+    if (not force and level != 'none' and same_doc
+            and state_hash is not None
+            and sess_last.get('state_hash') == state_hash
+            and sess_last.get('level') == level
+            and sess_last.get('overlay_version') == _state['overlay_version']):
+        since_seq = sess_last['seq']
+        hdr = _header()
+        msg = (f'# no change since seq {since_seq} (current seq={_state["seq"]} '
+               f'level={level}): state is identical to the previous read. '
+               f'Pass force=true to resend.')
+        stub = f'{hdr}\n{msg}' if hdr else msg
         toks = count_tokens(stub)
         _state['tokens_served'] += toks
+        _state['last_error'] = None
         _trace_read(level=level, stub=True, toks=toks)
         return stub + f'\n# glazyr tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}'
+
     t0 = time.perf_counter()
     overlay = _state['overlay'] if level != 'none' else None
     form_meta = _get_form_meta()
+
+    if (not force and level != 'none' and same_doc
+            and state_hash is not None
+            and sess_last.get('state_hash') != state_hash
+            and sess_last.get('level') == level
+            and sess_last.get('overlay_version') == _state['overlay_version']):
+        delta_text, _dcounts = _build_delta_peek(sess_last, level, overlay, form_meta)
+        if delta_text is not None:
+            read_ms = round((time.perf_counter() - t0) * 1000)
+            toks = count_tokens(delta_text)
+            _state['tokens_served'] += toks
+            _state['reads'] += 1
+            _state['last_error'] = None
+            if record_stub:
+                _state['last_served'] = key
+                _state['session_last_served'][sid] = {
+                    'doc_key': _state['doc_key'],
+                    'state_hash': state_hash,
+                    'seq': _state['seq'],
+                    'level': level,
+                    'overlay_version': _state['overlay_version'],
+                    'apc': _state['apc'],
+                }
+            else:
+                _state['last_served'] = None
+                _state['session_last_served'].pop(sid, None)
+            _mark_served()
+            _trace_read(level=level, toks=toks, read_ms=read_ms)
+            return delta_text + '\n' + _footer(toks, read_ms, level)
+
     text, _st = gf.serialize(_state['apc'], level, overlay, form_meta=form_meta)
     read_ms = round((time.perf_counter() - t0) * 1000)
     hdr = _header()
@@ -1322,8 +1699,25 @@ def do_peek(level='standard', force=False):
     toks = count_tokens(text)
     _state['tokens_served'] += toks
     _state['reads'] += 1
+    _state['last_error'] = None
     if level != 'none':
-        _state['last_served'] = key
+        if record_stub:
+            _state['last_served'] = key
+            _state['session_last_served'][sid] = {
+                'doc_key': _state['doc_key'],
+                'state_hash': state_hash,
+                'seq': _state['seq'],
+                'level': level,
+                'overlay_version': _state['overlay_version'],
+                'apc': _state['apc'],
+            }
+            if len(_state['session_last_served']) > 64:
+                oldest = next(iter(_state['session_last_served']))
+                if oldest != sid:
+                    _state['session_last_served'].pop(oldest, None)
+        else:
+            _state['last_served'] = None
+            _state['session_last_served'].pop(sid, None)
         _mark_served()
     _trace_read(level=level, toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, level)
@@ -1369,6 +1763,7 @@ def page_summary():
     toks = count_tokens(text)
     _state['tokens_served'] += toks
     _state['reads'] += 1
+    _state['last_error'] = None
     _mark_served()
     _trace_read(scope='summary', toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, 'summary')
@@ -1839,6 +2234,30 @@ def _click_with_fallback(node, node_id):
         errors.append(f'form submit raised {form_submit_err}')
     return '; '.join(errors), 'no_geometry', None
 
+def _parse_iso_ts(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _format_ts_age(ts_str, at_epoch=None):
+    now = time.time()
+    t = at_epoch if at_epoch is not None else _parse_iso_ts(ts_str)
+    age_s = max(0, round(now - t)) if t is not None else None
+    ts_disp = ts_str or (
+        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+        if t is not None else 'unknown')
+    age_disp = f'{age_s}s' if age_s is not None else 'unknown'
+    return ts_disp, age_disp, t
+
+
 @mcp.tool()
 def glazyr_status() -> str:
     """Bridge and browser health: current URL/title, state sequence,
@@ -1850,6 +2269,7 @@ def glazyr_status() -> str:
     state_ok = refresh_apc()
     url, title = page_info() if state_ok else ('', '')
     lines = ['# glazyr status',
+             f'version: {_package_version()}',
              f'url: {url or "(none)"}',
              f'title: {title or "(none)"}',
              f'seq: {_state["seq"]}',
@@ -1881,10 +2301,6 @@ def glazyr_status() -> str:
     # v0.3.2: producer liveness + resident identity, reported honestly.
     health = producer_health()
     lines.append(f'producer: {health["status"]} ({health["detail"]})')
-    if _state['producer_died']:
-        d = _state['producer_died']
-        lines.append(f'producer_died: at seq {d["seq"]} on '
-                     f'{d["url"] or "(no page)"} - {d["detail"]}')
     res = _state['resident']
     if res:
         lines.append(f'bridge_mode: resident (pid {os.getpid()}, '
@@ -1892,12 +2308,62 @@ def glazyr_status() -> str:
                      f'sessions_served: {res["sessions"]})')
     else:
         lines.append('bridge_mode: per-connection (stdio)')
+    if _state['last_error']:
+        lines.append(f'last_error: {_state["last_error"]}')
+
+    # v0.3.7: Error hygiene — historical records render only with timestamp +
+    # age and explicit historical labeling, separated from current producer
+    # state; prior-bridge-epoch records move to a single trailing history line.
+    hist_block = []
+    history_parts = []
+    if _state['producer_died']:
+        d = _state['producer_died']
+        d_ts, d_age, _ = _format_ts_age(d.get('ts'), d.get('at'))
+        d_epoch = d.get('bridge_epoch')
+        prior_pd = bool(d_epoch and _BRIDGE_INFO['epoch']
+                        and d_epoch != _BRIDGE_INFO['epoch'])
+        msg = (f'producer_died: at seq {d["seq"]} on '
+               f'{d["url"] or "(no page)"} - {d["detail"]} '
+               f'(ts={d_ts}, age={d_age})')
+        if prior_pd:
+            history_parts.append(f'[historical] {msg}')
+        else:
+            hist_block.append(f'producer_died (historical): at seq {d["seq"]} on '
+                              f'{d["url"] or "(no page)"} - {d["detail"]} '
+                              f'(ts={d_ts}, age={d_age})')
+
     kr = _read_kill_record()
     if kr:
         kstat = 'confirmed' if kr.get('verified_dead') else 'unconfirmed'
-        lines.append(f'kill_record: {kstat} (ts={kr.get("ts")}, reason={kr.get("reason")})')
-    if _state['last_error']:
-        lines.append(f'last_error: {_state["last_error"]}')
+        k_ts, k_age, k_t = _format_ts_age(kr.get('ts'))
+        prior_kr = False
+        if kr.get('writer_pid') is not None and kr.get('writer_pid') != os.getpid():
+            prior_kr = True
+        elif kr.get('launcher_pid') is not None:
+            prior_kr = True
+        elif k_t is not None and k_t < _BRIDGE_INFO['started_at']:
+            prior_kr = True
+        else:
+            for entry in (kr.get('killed_pids') or []):
+                if entry.get('role') in ('resident', 'private_bridge'):
+                    if entry.get('epoch') and _BRIDGE_INFO['epoch'] and entry['epoch'] != _BRIDGE_INFO['epoch']:
+                        prior_kr = True
+                        break
+        if prior_kr:
+            history_parts.append(
+                f'[historical] kill_record: {kstat} '
+                f'(ts={k_ts}, age={k_age}, reason={kr.get("reason")})')
+        else:
+            hist_block.append(
+                f'kill_record (historical): {kstat} '
+                f'(ts={k_ts}, age={k_age}, reason={kr.get("reason")})')
+
+    if hist_block:
+        lines.append('')
+        lines.extend(hist_block)
+    if history_parts:
+        lines.append('')
+        lines.append('history: ' + '; '.join(history_parts))
     return '\n'.join(lines)
 
 @mcp.tool()
@@ -1943,6 +2409,7 @@ def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
         text += '\n' + note
     toks = count_tokens(text)
     _state['tokens_served'] += toks
+    _state['last_error'] = None
     _trace_read(scope='subtree', toks=toks, read_ms=read_ms,
                 provenance='inferred' if note else 'observed')
     return text + '\n' + _footer(toks, read_ms, level)
@@ -1984,6 +2451,7 @@ def glazyr_find(query: str, limit: int = 20) -> str:
     text = '\n'.join(l for l in lines if l)
     toks = count_tokens(text)
     _state['tokens_served'] += toks
+    _state['last_error'] = None
     _trace_read(scope='find', toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, 'find')
 
@@ -2132,8 +2600,12 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
     _nav_outcome(ref, (_state['nav_evidence'] or {}).get('old_doc'))
     died = _state.pop('death_unreported', None)
     if full:
-        out = do_peek(level, force=True)
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
+        out = do_peek(level, force=True, record_stub=settled)
+        if not settled:
+            out += '\nnote: state may still be settling'
     else:
+        _state['session_last_served'].pop(_cur_session(), None)
         out = page_summary()
     if died:
         # The agent asked to go somewhere new: the navigation stands, on
@@ -2283,6 +2755,9 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
                 break
     finally:
         _state['trace_action'] = None
+    settled = True
+    if changed:
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
     new_doc = _state['doc_key']
     if changed:
         if new_doc is not None and new_doc != old_doc:
@@ -2295,7 +2770,9 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
             # seq moved but no document identity to prove a navigation.
             _trace_outcome(ref, 'inferred', status='ok', navigated='unknown',
                            method=method, new_state=_state_ref())
-        out = do_peek(level, force=True)
+        out = do_peek(level, force=True, record_stub=settled)
+        if not settled:
+            out += '\nnote: state may still be settling'
         return (note + '\n' + out) if note else out
     # No new document within the wait: a timeout-based "false" is
     # inferred; any CHECKED delta is a bridge assertion on top.
@@ -2312,6 +2789,67 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
     toks = count_tokens(ack)
     _state['tokens_served'] += toks
     return ack + f'\n# glazyr tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}'
+
+_TYPE_SETTLE_MAX_MS = 1200
+
+
+def _form_subtree_snapshot(apc, target_id):
+    """Return (enclosing_form_or_container_id, {dom_id: attr_type}) for the
+    form (or nearest parent container) holding target_id."""
+    if apc is None:
+        return None, {}
+    def find_path(n, path):
+        did = n.content_attributes.common_ancestor_dom_node_id
+        cur = path + [n]
+        if did == target_id:
+            return cur
+        for c in n.children_nodes:
+            r = find_path(c, cur)
+            if r is not None:
+                return r
+        return None
+    path = find_path(apc.root_node, [])
+    if not path:
+        return None, {}
+    anc = next((n for n in reversed(path[:-1])
+                if T.get(n.content_attributes.attribute_type) == 'FORM'), None)
+    if anc is None:
+        anc = path[-2] if len(path) >= 2 else path[0]
+    anc_id = anc.content_attributes.common_ancestor_dom_node_id or None
+    nodes_map = {}
+    def collect(n):
+        did = n.content_attributes.common_ancestor_dom_node_id
+        tname = T.get(n.content_attributes.attribute_type, '?')
+        if did:
+            nodes_map[did] = tname
+        for c in n.children_nodes:
+            collect(c)
+    collect(anc)
+    return anc_id, nodes_map
+
+
+def _detect_type_rerender(seq_before, doc_before, real_id, form_root_id, form_nodes_before):
+    """Check whether page state advanced materially (seq jump >= 2,
+    document change, or form/sibling nodes replaced/removed)."""
+    if _state['doc_key'] != doc_before:
+        return True
+    if _state['seq'] - seq_before >= 2:
+        return True
+    if real_id not in _state['nodes']:
+        return True
+    if form_root_id is not None and form_root_id not in _state['nodes']:
+        return True
+    if form_nodes_before:
+        _cur_root, cur_nodes = _form_subtree_snapshot(_state['apc'], real_id)
+        for did in form_nodes_before:
+            if did != real_id and did not in cur_nodes:
+                return True
+        # Non-TEXT interactive/control/link nodes added inside the form subtree
+        for did, tname in cur_nodes.items():
+            if did not in form_nodes_before and tname in ('FORM_CONTROL', 'ANCHOR', 'FORM'):
+                return True
+    return False
+
 
 @mcp.tool()
 def glazyr_type(node_id: int, text: str) -> str:
@@ -2337,6 +2875,10 @@ def glazyr_type(node_id: int, text: str) -> str:
                        error_class='stale_node', error=msg)
         return msg
     real_id = node.content_attributes.common_ancestor_dom_node_id
+    node_desc = _node_desc(real_id, node)
+    seq_before = _state['seq']
+    doc_before = _state['doc_key']
+    form_root_id, form_nodes_before = _form_subtree_snapshot(_state['apc'], real_id)
     secret = _is_credential(node)
     if secret:
         ref = _trace_action('type', target=_trace_target(node_id, real_id, node),
@@ -2345,6 +2887,7 @@ def glazyr_type(node_id: int, text: str) -> str:
         ref = _trace_action('type', target=_trace_target(node_id, real_id, node),
                             value=text)
     _state['trace_action'] = ref
+    rerendered = False
     try:
         try:
             err = _click_node(node)
@@ -2368,15 +2911,49 @@ def glazyr_type(node_id: int, text: str) -> str:
         else:
             shown = repr(text)
             _overlay_set(real_id, 'value', f'value={text!r} (bridge-asserted)')
+        # v0.3.7 (Item 5): detect material page state advance / form re-render
+        # during type so callers know sibling nodes may have been replaced.
+        # An initial +1 seq tick (typing echo) must not end detection early;
+        # return early only after a re-render or seq jump >= 2 has settled.
+        last_seq, _ = read_payload()
+        if not last_seq:
+            last_seq = _state['seq']
+        now = time.monotonic()
+        last_change = now
+        deadline = now + (_TYPE_SETTLE_MAX_MS / 1000.0)
+        if last_seq != seq_before:
+            refresh_apc()
+            rerendered = _detect_type_rerender(
+                seq_before, doc_before, real_id, form_root_id, form_nodes_before)
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if rerendered and (now - last_change) >= 0.25:
+                break
+            time.sleep(min(0.05, max(0.005, deadline - now)))
+            seq_now, _ = read_payload()
+            if seq_now and seq_now != last_seq:
+                last_seq = seq_now
+                last_change = time.monotonic()
+                refresh_apc()
+                rerendered = _detect_type_rerender(
+                    seq_before, doc_before, real_id, form_root_id, form_nodes_before)
+        refresh_apc()
+        rerendered = _detect_type_rerender(
+            seq_before, doc_before, real_id, form_root_id, form_nodes_before)
     finally:
         _state['trace_action'] = None
     # The producer never reports form values back: a fill stays
     # asserted for its whole life (FILLS_OBSERVABLE is False).
     _trace_outcome(ref, 'inferred' if real_id != node_id else 'asserted',
                    status='ok')
-    ack = (f'Glazyr: typed {len(text)} chars into {_node_desc(real_id, node)} '
+    ack = (f'Glazyr: typed {len(text)} chars into {node_desc} '
            f'→ value={shown} (bridge-asserted). Page state confirms it '
            f'after the next navigation.')
+    if rerendered:
+        ack += (f'\nnote: page state advanced to seq {_state["seq"]} during '
+                f'type; sibling nodes may have been replaced — re-find before clicking.')
     if note:
         ack = note + '\n' + ack
     return ack
@@ -2404,8 +2981,13 @@ def glazyr_scroll(direction: str = 'down', amount: int = 600,
     wait_for_new_seq(old_seq, timeout=5)
     changed = (_state['doc_key'] != old_doc) if old_doc is not None \
         else (_state['seq'] != old_seq)
+    settled = True
+    if changed:
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
     _trace_outcome(ref, 'asserted', status='ok', new_state=_state_ref())
-    out = do_peek(level, force=changed)
+    out = do_peek(level, force=changed, record_stub=settled)
+    if changed and not settled:
+        out += '\nnote: state may still be settling'
     if not changed:
         out += '\n# note: scroll did not trigger a state refresh in v0 (producer writes on load); geometry in the previous state remains valid for clicks.'
     return out
@@ -2508,13 +3090,7 @@ def _glazyr_home():
     return os.environ.get('GLAZYR_HOME') or os.path.join(
         os.path.expanduser('~'), '.glazyr')
 
-def _package_version():
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               '..', 'package.json')) as f:
-            return json.load(f).get('version', 'unknown')
-    except Exception:
-        return 'unknown'
+
 
 # The client->server methods MCP SDK 1.30.x understands. Anything
 # outside this set never reaches the SDK validator (see the shield
@@ -2564,6 +3140,8 @@ def _run_resident():
     if os.fork() != 0:
         os._exit(0)
     os.setsid()
+    _BRIDGE_INFO['started_at'] = time.time()
+    _BRIDGE_INFO['epoch'] = _epoch_of(os.getpid())
 
     home = _glazyr_home()
     os.makedirs(home, exist_ok=True)
@@ -2812,7 +3390,9 @@ def _run_resident():
             browser_kills.append({'pid': bpid, 'epoch': _epoch_of(bpid), 'role': 'browser',
                                   'signal': sig_used,
                                   'confirmed_dead': not _pid_alive(bpid)})
-        for pid in _shell_pids():
+        shell_victims = ([] if (_state.get('browser') is None and _other_bridge_owns_port())
+                         else _shell_pids())
+        for pid in shell_victims:
             try:
                 os.kill(pid, 9)
             except Exception:
