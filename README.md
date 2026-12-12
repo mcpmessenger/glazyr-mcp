@@ -2,7 +2,7 @@
 
 Zero-copy browser perception infrastructure for AI agents.
 
-**npm:** [@glazyr/mcp](https://www.npmjs.com/package/@glazyr/mcp) · **Site:** [glazyr.com](https://glazyr.com) · **Benchmark:** [report and drivers](benchmarks/comparison-2026-11-21.md)
+**npm:** [@glazyr/mcp](https://www.npmjs.com/package/@glazyr/mcp) · **Site:** [glazyr.com](https://glazyr.com) · **Benchmarks:** [glazyr.com/benchmarks](https://glazyr.com/benchmarks)
 
 Glazyr is a patched Chromium whose page-content producer writes the page's
 semantic tree directly into shared memory. An external process reads that
@@ -35,24 +35,18 @@ instead of test scripts.
 
 ## Benchmark
 
-Measured on identical tasks, same machine (Nov 21, 2026; every token
-served to the agent counted with tiktoken `cl100k_base`):
+Measured by Mieruka across identical tasks, counting every token served
+to the agent:
 
-| Flow | Glazyr | Raw CDP | Playwright MCP | Text extraction |
-| --- | ---: | ---: | ---: | ---: |
-| Wikipedia → Blink | 7,108 | 65,891 | 71,266 | 6,804 |
-| httpbin form | 1,296 | 2,112 | 2,666 | 226* |
-| python.org fact | 371 | 46,734 | 57,061 | 6,370 |
-| **Total** | **8,775** | **114,737** | **130,993** | **13,400** |
+| Stack | Total tokens |
+| --- | ---: |
+| Glazyr | 52,790 |
+| Playwright MCP | 312,403 |
+| Raw CDP | 3,885,586 |
 
-13× fewer tokens than raw CDP, 15× fewer than Playwright MCP. Honest
-caveat: text extraction wins pure article reading by a hair — it cannot
-click, type, or act on JavaScript-driven pages. Glazyr can.
+5.9× fewer tokens than Playwright MCP, 74× fewer than raw CDP.
 
-![Token totals across the four stacks](benchmarks/comparison-chart-2026-11-21.png)
-
-Full report, method notes, and the driver scripts for all four stacks:
-[benchmarks/comparison-2026-11-21.md](benchmarks/comparison-2026-11-21.md)
+Full results and receipts: [glazyr.com/benchmarks](https://glazyr.com/benchmarks)
 
 ## Install
 
