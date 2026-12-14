@@ -56,6 +56,8 @@ Full report, method notes, and the driver scripts for all four stacks:
 
 ## Install
 
+**Platforms:** Linux x64, or Windows with WSL2. macOS builds do not exist yet.
+
 First run downloads the browser bundle (~106 MB) and creates a Python
 environment under `~/.glazyr` — expect a minute or two. After that,
 startup is silent and the browser launches and manages itself.
@@ -122,12 +124,9 @@ args = ["-d", "Ubuntu", "-u", "root", "--", "npx", "-y", "@glazyr/mcp"]
 
 ## Requirements
 
-- Linux x64, or Windows with WSL2
 - Node.js 18+
-- Python 3.10+ (the bridge runs in an isolated venv it creates itself)
+- Python 3.10+ with `python3-venv` (the bridge runs in an isolated venv it creates itself; stock Debian/Ubuntu do not ship it — `sudo apt install python3-venv`)
 - ~450 MB disk for the browser bundle
-
-macOS builds do not exist yet.
 
 ## The ten tools
 
