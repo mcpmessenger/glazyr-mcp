@@ -173,33 +173,304 @@ function writeBundleStamp(bundleHash, shellHash) {
   } catch {}
 }
 
-function download(url, dest, redirects = 0) {
+function downloadMetaPath(dest) {
+  return `${dest}.meta.json`;
+}
+
+function unlinkQuiet(filePath) {
+  try { fs.unlinkSync(filePath); } catch {}
+}
+
+function readDownloadMeta(dest) {
+  try {
+    const obj = JSON.parse(fs.readFileSync(downloadMetaPath(dest), 'utf8'));
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDownloadMeta(dest, meta) {
+  try {
+    const metaPath = downloadMetaPath(dest);
+    const tmpMeta = `${metaPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2) + '\n');
+    fs.renameSync(tmpMeta, metaPath);
+  } catch {}
+}
+
+function parseContentRange206(header) {
+  if (!header || typeof header !== 'string') return null;
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(header.trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = Number(m[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(total)) {
+    return null;
+  }
+  if (start < 0 || end < start || end >= total) return null;
+  return { start, end, total };
+}
+
+function parseContentRange416(header) {
+  if (!header || typeof header !== 'string') return null;
+  const m = /^bytes\s+\*\/(\d+)$/i.exec(header.trim());
+  if (!m) return null;
+  const total = Number(m[1]);
+  if (!Number.isSafeInteger(total) || total <= 0) return null;
+  return { total };
+}
+
+function hasValidatorMismatch(meta, resHeaders) {
+  if (!meta) return false;
+  const resEtag = resHeaders.etag || null;
+  const resLm = resHeaders['last-modified'] || null;
+  if (meta.etag && resEtag && resEtag !== meta.etag) return true;
+  if (!meta.etag && meta.lastModified && resLm && resLm !== meta.lastModified) return true;
+  return false;
+}
+
+function claimOrphanedPartial(dest, expectedUrl) {
+  if (fs.existsSync(dest)) return true;
+  let entries = [];
+  try { entries = fs.readdirSync(HOME); } catch { return false; }
+  const candidates = [];
+  for (const name of entries) {
+    let pid = null;
+    const m = /^bundle-(\d+)\.tar\.xz$/.exec(name);
+    if (m) {
+      pid = parseInt(m[1], 10);
+      if (pid === process.pid || pidAlive(pid)) continue;
+    } else if (name !== 'bundle.tar.xz') {
+      continue;
+    }
+    const filePath = path.join(HOME, name);
+    const metaPath = downloadMetaPath(filePath);
+    let st = null;
+    try { st = fs.statSync(filePath); } catch { continue; }
+    if (!st.isFile()) continue;
+    if (st.size === 0) {
+      unlinkQuiet(filePath);
+      unlinkQuiet(metaPath);
+      continue;
+    }
+    const meta = readDownloadMeta(filePath);
+    if (meta && meta.url && meta.url !== expectedUrl) continue;
+    candidates.push({ name, filePath, metaPath, size: st.size });
+  }
+  candidates.sort((a, b) => b.size - a.size);
+  for (const cand of candidates) {
+    try {
+      fs.renameSync(cand.filePath, dest);
+      if (fs.existsSync(cand.metaPath)) {
+        try { fs.renameSync(cand.metaPath, downloadMetaPath(dest)); } catch {}
+      }
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function download(url, dest, opts = {}) {
+  const redirects = opts.redirects || 0;
+  const restarts = opts.restarts || 0;
+  const originalUrl = opts.originalUrl || url;
+  let attempt = opts.attempt || null;
+
+  if (redirects > 5) return Promise.reject(new Error('too many redirects'));
+
+  if (!attempt) {
+    let existingSize = 0;
+    try {
+      const st = fs.statSync(dest);
+      if (st.isFile()) existingSize = st.size;
+    } catch {}
+    let meta = readDownloadMeta(dest);
+    if (existingSize > 0 && meta && meta.url && meta.url !== originalUrl) {
+      unlinkQuiet(dest);
+      unlinkQuiet(downloadMetaPath(dest));
+      existingSize = 0;
+      meta = null;
+    }
+    const headers = {};
+    if (existingSize > 0) {
+      headers.Range = `bytes=${existingSize}-`;
+      let ifRange = null;
+      if (meta) {
+        if (meta.etag && !String(meta.etag).startsWith('W/')) {
+          ifRange = meta.etag;
+        } else if (meta.lastModified) {
+          ifRange = meta.lastModified;
+        }
+      }
+      if (ifRange) headers['If-Range'] = ifRange;
+      log(`resuming browser bundle from byte ${existingSize} (Range: ${headers.Range}${ifRange ? `, If-Range: ${ifRange}` : ''})`);
+    }
+    attempt = { existingSize, meta, headers };
+  }
+
   return new Promise((resolve, reject) => {
-    if (redirects > 5) return reject(new Error('too many redirects'));
     const transport = url.startsWith('https:') ? https : http;
-    transport.get(url, (res) => {
+    const req = transport.get(url, { headers: attempt.headers }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        return resolve(download(res.headers.location, dest, redirects + 1));
+        let nextUrl;
+        try {
+          nextUrl = new URL(res.headers.location, url).toString();
+        } catch (e) {
+          return reject(new Error(`invalid redirect location: ${res.headers.location}`));
+        }
+        return resolve(download(nextUrl, dest, {
+          redirects: redirects + 1,
+          restarts,
+          originalUrl,
+          attempt,
+        }));
       }
-      if (res.statusCode !== 200) {
+
+      if (res.statusCode === 416) {
+        res.resume();
+        const cr = parseContentRange416(res.headers['content-range']);
+        const mismatch = hasValidatorMismatch(attempt.meta, res.headers);
+        if (!mismatch && cr && attempt.existingSize > 0 && attempt.existingSize === cr.total) {
+          log(`browser bundle partial already complete (${attempt.existingSize}/${cr.total} bytes via HTTP 416); proceeding to verification.`);
+          return resolve();
+        }
+        unlinkQuiet(dest);
+        unlinkQuiet(downloadMetaPath(dest));
+        if (restarts >= 2) {
+          return reject(new Error(`download failed: HTTP 416 for ${url}`));
+        }
+        const reason = mismatch ? 'asset version changed'
+          : !cr ? 'unknown asset total'
+          : `partial size ${attempt.existingSize} != total ${cr.total}`;
+        log(`HTTP 416 (${reason}); restarting clean download.`);
+        return resolve(download(originalUrl, dest, {
+          redirects: 0,
+          restarts: restarts + 1,
+          originalUrl,
+          attempt: null,
+        }));
+      }
+
+      let writeFlags = 'w';
+      let seen = 0;
+      let expectedTotal = 0;
+      let lastPct = -1;
+
+      if (res.statusCode === 206) {
+        const cr = parseContentRange206(res.headers['content-range']);
+        const rawCl = res.headers['content-length'];
+        const cl = rawCl != null ? Number(rawCl) : null;
+        const expectedRemaining = cr ? (cr.end - cr.start + 1) : -1;
+        const rangeValid = Boolean(
+          attempt.existingSize > 0 &&
+          cr &&
+          cr.start === attempt.existingSize &&
+          cr.end === cr.total - 1 &&
+          (cl == null || (Number.isSafeInteger(cl) && cl === expectedRemaining))
+        );
+        const validatorMismatch = hasValidatorMismatch(attempt.meta, res.headers) ||
+          Boolean(attempt.meta && attempt.meta.total && cr && cr.total !== attempt.meta.total);
+
+        if (!rangeValid || validatorMismatch) {
+          res.resume();
+          unlinkQuiet(dest);
+          unlinkQuiet(downloadMetaPath(dest));
+          if (restarts >= 2) {
+            return reject(new Error(`download resume validation failed for ${url}`));
+          }
+          log(validatorMismatch
+            ? 'asset metadata mismatch on HTTP 206; restarting clean download.'
+            : 'invalid HTTP 206 Content-Range; restarting clean download.');
+          return resolve(download(originalUrl, dest, {
+            redirects: 0,
+            restarts: restarts + 1,
+            originalUrl,
+            attempt: null,
+          }));
+        }
+
+        writeFlags = 'a';
+        seen = attempt.existingSize;
+        expectedTotal = cr.total;
+        lastPct = Math.floor((seen / expectedTotal) * 100);
+        writeDownloadMeta(dest, {
+          url: originalUrl,
+          etag: res.headers.etag || (attempt.meta && attempt.meta.etag) || null,
+          lastModified: res.headers['last-modified'] || (attempt.meta && attempt.meta.lastModified) || null,
+          total: cr.total,
+        });
+      } else if (res.statusCode === 200) {
+        const total = parseInt(res.headers['content-length'] || '0', 10);
+        if (attempt.existingSize > 0) {
+          log('server answered HTTP 200; restarting clean download.');
+        }
+        expectedTotal = Number.isFinite(total) && total > 0 ? total : 0;
+        writeDownloadMeta(dest, {
+          url: originalUrl,
+          etag: res.headers.etag || null,
+          lastModified: res.headers['last-modified'] || null,
+          total: expectedTotal || null,
+        });
+      } else {
         res.resume();
         return reject(new Error(`download failed: HTTP ${res.statusCode} for ${url}`));
       }
-      const total = parseInt(res.headers['content-length'] || '0', 10);
-      let seen = 0, lastPct = -1;
-      const out = fs.createWriteStream(dest);
+
+      let settled = false;
+      const out = fs.createWriteStream(dest, { flags: writeFlags });
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { out.destroy(); } catch {}
+        try { res.destroy(); } catch {}
+        reject(err);
+      };
+      const finishOk = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+
       res.on('data', (chunk) => {
         seen += chunk.length;
-        if (total) {
-          const pct = Math.floor((seen / total) * 100);
+        if (expectedTotal) {
+          const pct = Math.floor((seen / expectedTotal) * 100);
           if (pct >= lastPct + 10) { lastPct = pct; log(`browser bundle: ${pct}%`); }
         }
       });
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error(`download aborted for ${url}`)));
+      res.on('close', () => {
+        if (!res.complete && !settled) {
+          fail(new Error(`download interrupted before completion for ${url}`));
+        }
+      });
+      out.on('error', fail);
+      out.on('finish', () => {
+        out.close((closeErr) => {
+          if (closeErr) return fail(closeErr);
+          if (!res.complete) {
+            return fail(new Error(`download ended incomplete for ${url}`));
+          }
+          if (expectedTotal > 0) {
+            try {
+              const actualSize = fs.statSync(dest).size;
+              if (actualSize !== expectedTotal) {
+                return fail(new Error(`download size mismatch: expected ${expectedTotal} bytes, got ${actualSize}`));
+              }
+            } catch (e) {
+              return fail(e);
+            }
+          }
+          finishOk();
+        });
+      });
       res.pipe(out);
-      out.on('finish', () => out.close(resolve));
-      out.on('error', reject);
-    }).on('error', reject);
+    });
+    req.on('error', reject);
   });
 }
 
@@ -237,24 +508,33 @@ async function ensureBrowser() {
   log('first run: downloading the Glazyr browser bundle (~100 MB) from', BUNDLE_URL);
   fs.mkdirSync(BROWSER_DIR, { recursive: true });
   const tmp = path.join(HOME, `bundle-${process.pid}.tar.xz`);
+  claimOrphanedPartial(tmp, BUNDLE_URL);
   await download(BUNDLE_URL, tmp).catch((e) => {
-    try { fs.unlinkSync(tmp); } catch {}
+    try {
+      if (fs.existsSync(tmp) && fs.statSync(tmp).size === 0) {
+        unlinkQuiet(tmp);
+        unlinkQuiet(downloadMetaPath(tmp));
+      }
+    } catch {}
     die(e.message);
   });
   // v0.3.6 (#5): verify downloaded bundle against its pinned SHA-256 hash
   const actual = await sha256File(tmp).catch((e) => {
-    try { fs.unlinkSync(tmp); } catch {}
+    unlinkQuiet(tmp);
+    unlinkQuiet(downloadMetaPath(tmp));
     die(`failed to hash downloaded bundle: ${e.message}`);
   });
   if (actual !== BUNDLE_SHA256) {
-    try { fs.unlinkSync(tmp); } catch {}
+    unlinkQuiet(tmp);
+    unlinkQuiet(downloadMetaPath(tmp));
     die(`browser bundle checksum mismatch for ${BUNDLE_URL}: ` +
         `expected sha256=${BUNDLE_SHA256}, got sha256=${actual} ` +
         '(refusing to extract partial, corrupt, or tampered bundle).');
   }
   log(`browser bundle checksum verified (sha256=${actual.slice(0, 12)}...).`);
   const r = run('tar', ['-xJf', tmp, '-C', BROWSER_DIR, '--strip-components=1']);
-  try { fs.unlinkSync(tmp); } catch {}
+  unlinkQuiet(tmp);
+  unlinkQuiet(downloadMetaPath(tmp));
   if (r.status !== 0 || !fs.existsSync(SHELL)) {
     die('browser bundle extraction failed (needs tar with xz support).');
   }
