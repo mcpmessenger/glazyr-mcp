@@ -65,9 +65,16 @@ Runs inside WSL on the workstation, next to the browser. The client
 import contextvars, fcntl, hashlib, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.request
 from urllib.parse import urlparse
 
-# The bridge's own version - the single source for trace emitter
-# identity (v0.3.4; before, it lived only in the docstring).
-VERSION = '0.3.4'
+def _package_version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               '..', 'package.json'), encoding='utf-8') as f:
+            return str(json.load(f).get('version', 'unknown'))
+    except Exception:
+        return 'unknown'
+
+# The bridge's own version - read from package.json at runtime (v0.3.7).
+VERSION = _package_version()
 
 # FastMCP's settings read .env from the CWD; pin CWD to the bridge dir so
 # any client's working directory can't break startup.
@@ -91,7 +98,17 @@ from mcp.server.fastmcp import FastMCP
 SHELL = os.environ.get("GLAZYR_SHELL", "/root/chromium/src/out/Default/headless_shell")
 SEM_SIZE = 4 * 1024 * 1024
 HDR = 144
-CDP_PORT = 9224
+def _parse_cdp_port():
+    raw = os.environ.get('GLAZYR_CDP_PORT') or os.environ.get('GLAZYR_DEBUG_PORT') or '9224'
+    try:
+        port = int(str(raw).strip())
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    raise ValueError(f'Invalid GLAZYR_CDP_PORT / GLAZYR_DEBUG_PORT: {raw!r}')
+
+CDP_PORT = _parse_cdp_port()
 # Desktop UA for the same Chromium version: headless_shell's default
 # HeadlessChrome UA is a bot-detection signal (both dogfood agents were
 # throttled by Hacker News). Whether this lifts the throttle is a test,
@@ -100,6 +117,7 @@ USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36')
 
 mcp = FastMCP("glazyr")
+mcp._mcp_server.version = _package_version()
 
 _state = {
     'browser': None,      # subprocess.Popen
@@ -115,6 +133,7 @@ _state = {
     'overlay': {},        # dom_id -> {kind: annotation} bridge-asserted actions
     'overlay_version': 0,
     'last_served': None,  # (seq, level, overlay_version) of last full peek
+    'session_last_served': {},  # v0.3.7: session -> {doc_key, state_hash, seq, level, overlay_version}
     'doc_key': None,      # main_frame_data.document_identifier of current state
     'page_url': '',
     'page_title': '',
@@ -131,6 +150,10 @@ _state = {
     'trace_action': None, # n of the action event currently executing
     'nav_evidence': None, # how the last _navigate_attempt confirmed its landing
     'death_unreported': None,  # producer death found outside the guard; the next guarded call reports it
+    # v0.3.6:
+    'form_meta_key': None,     # (epoch, seq, id(apc)) cache key for CDP form metadata (#7)
+    'form_meta': {},           # dom_id -> {'method', 'required', 'maxlength', 'pattern'}
+    'dom_enabled_ws': None,    # ws object for which DOM.enable was already sent
 }
 _last_payload_pid = [None]   # producer pid behind the last read_payload()
 
@@ -149,15 +172,28 @@ except Exception:
     TOKENIZER = 'chars/4'
 
 # ---------- shared memory ----------
+def _cmdline_args(pid):
+    try:
+        raw = open(f'/proc/{pid}/cmdline', 'rb').read()
+        return [a.decode('utf-8', 'ignore') for a in raw.split(b'\x00') if a]
+    except Exception:
+        return []
+
+def _is_our_port_shell(args):
+    if not args:
+        return False
+    joined = ' '.join(args)
+    if 'headless_shell' not in joined:
+        return False
+    return bool(re.search(rf'(?:^|\s)--remote-debugging-port={CDP_PORT}(?:$|\s)', joined))
+
 def find_sem():
-    """Locate the producer's shared-memory region. Returns
-    (fd_path, producer_pid) or (None, None)."""
+    """Locate this instance's producer shared-memory region (scoped to
+    CDP_PORT so multiple Glazyr instances on one machine stay isolated).
+    Returns (fd_path, producer_pid) or (None, None)."""
     for pid in [p for p in os.listdir('/proc') if p.isdigit()]:
-        try:
-            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().decode(errors='ignore')
-        except Exception:
-            continue
-        if 'headless_shell' not in cmd:
+        args = _cmdline_args(pid)
+        if not _is_our_port_shell(args):
             continue
         fd_dir = f'/proc/{pid}/fd'
         try:
@@ -192,9 +228,13 @@ def read_payload():
     finally:
         os.close(f)
 
-def _sig_of(node):
+def _sig_of(node, control_labels=None):
     """Identity signature for stale-id re-resolution: what a node IS,
-    independent of its per-document DOM id."""
+    independent of its per-document DOM id.
+
+    v0.3.6 (#1): includes descendant text (anchors and buttons keep their
+    visible text in child TEXT nodes) and associated label/role so re-match
+    works on re-rendering pages even when hrefs repeat or lack query stability."""
     a = node.content_attributes
     t = T.get(a.attribute_type)
     sig = {'type': t}
@@ -205,8 +245,16 @@ def _sig_of(node):
         sig['name'] = fc.field_name
         sig['fctype'] = cq.FormControlType.Name(fc.form_control_type)
     txt = gf.node_text(node).strip()
+    if not txt and t in ('ANCHOR', 'FORM_CONTROL', 'HEADING', 'PARAGRAPH', 'LIST_ITEM', 'TABLE_CELL'):
+        txt = gf.subtree_text(node, 80).strip()
     if txt:
-        sig['text'] = txt[:60]
+        sig['text'] = txt[:80]
+    did = a.common_ancestor_dom_node_id
+    lbl = (a.label or '').strip()
+    if not lbl and control_labels and did in control_labels:
+        lbl = control_labels[did]
+    if lbl:
+        sig['label'] = lbl[:60]
     return sig
 
 def _sig_strong(sig):
@@ -214,7 +262,9 @@ def _sig_strong(sig):
         return True
     if sig.get('name'):
         return True
-    return len(sig.get('text', '')) >= 8
+    if sig.get('label'):
+        return True
+    return len(sig.get('text', '')) >= 4
 
 def _unwrap(v):
     return v.value if hasattr(v, 'value') else v
@@ -234,11 +284,12 @@ def refresh_apc():
         apc.ParseFromString(payload)
         nodes = {}
         sigs = {}
+        control_labels, _ = gf.collect_control_labels(apc.root_node)
         def rec(n):
             did = n.content_attributes.common_ancestor_dom_node_id
             if did:
                 nodes[did] = n
-                sigs[did] = _sig_of(n)
+                sigs[did] = _sig_of(n, control_labels)
             for c in n.children_nodes:
                 rec(c)
         rec(apc.root_node)
@@ -282,6 +333,49 @@ def wait_for_new_seq(old_seq, timeout=20):
     refresh_apc()
     return False
 
+def _doc_ready_complete():
+    """True iff document.readyState === 'complete' over CDP."""
+    try:
+        r = cdp('Runtime.evaluate', {
+            'expression': 'document.readyState',
+            'returnByValue': True,
+        })
+        return (r.get('result') or {}).get('value') == 'complete'
+    except Exception:
+        return False
+
+
+def _wait_for_settle(quiet_ms=800, max_wait_ms=2500):
+    """Poll until BOTH hold: document.readyState === 'complete' AND seq
+    has not advanced for quiet_ms (max max_wait_ms). Refresh _state and
+    return True if settled within max_wait_ms, False if max expired (v0.3.7)."""
+    last_seq, _ = read_payload()
+    if not last_seq:
+        last_seq = _state['seq']
+    now = time.monotonic()
+    last_change = now
+    deadline = now + (max_wait_ms / 1000.0)
+    quiet_s = quiet_ms / 1000.0
+    settled = False
+    while True:
+        now = time.monotonic()
+        if (now - last_change) >= quiet_s and _doc_ready_complete():
+            seq_recheck, _ = read_payload()
+            if not seq_recheck or seq_recheck == last_seq:
+                settled = True
+                break
+            last_seq = seq_recheck
+            last_change = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(0.08, max(0.005, deadline - now)))
+        seq, _ = read_payload()
+        if seq and seq != last_seq:
+            last_seq = seq
+            last_change = time.monotonic()
+    refresh_apc()
+    return settled
+
 # ---------- producer liveness (v0.3.2) ----------
 def _pid_alive(pid):
     """True if pid exists and is not a zombie."""
@@ -294,16 +388,46 @@ def _pid_alive(pid):
         return False
 
 def _shell_pids():
-    """PIDs of live headless_shell processes (zombies excluded)."""
-    out = []
-    for pid in [p for p in os.listdir('/proc') if p.isdigit()]:
-        try:
-            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().decode(errors='ignore')
-        except Exception:
+    """PIDs of live headless_shell processes belonging to THIS instance's
+    CDP_PORT (zombies excluded). Never touches headless_shell processes on
+    other debug ports."""
+    roots = set()
+    popen = _state.get('browser')
+    if popen is not None and _pid_alive(popen.pid):
+        roots.add(popen.pid)
+    proc_info = {}
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
             continue
-        if 'headless_shell' in cmd and _pid_alive(int(pid)):
-            out.append(int(pid))
-    return out
+        pid = int(p)
+        if not _pid_alive(pid):
+            continue
+        args = _cmdline_args(pid)
+        if not args or not any('headless_shell' in a for a in args):
+            continue
+        try:
+            st = open(f'/proc/{pid}/stat', 'rb').read().rsplit(b')', 1)[1].split()
+            ppid = int(st[1])
+            pgid = int(st[2])
+        except Exception:
+            ppid, pgid = 0, 0
+        proc_info[pid] = (ppid, pgid, args)
+        if _is_our_port_shell(args):
+            roots.add(pid)
+    if not roots:
+        return []
+    root_pgids = {proc_info[r][1] for r in roots if r in proc_info and proc_info[r][1]}
+    matched = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, pgid, _args) in proc_info.items():
+            if pid in matched:
+                continue
+            if ppid in matched or (pgid and pgid in root_pgids):
+                matched.add(pid)
+                changed = True
+    return sorted(pid for pid in matched if _pid_alive(pid))
 
 def _renderer_probe(timeout=3):
     """Ask the bound page's renderer to evaluate a trivial expression
@@ -391,9 +515,14 @@ def _drop_dead_state(detail, via):
     applied by DOM id to whatever page the fresh browser loaded) - and
     trace freshness dead + invalidation{producer_dead}. Returns the
     explicit error for the caller. Never relaunches by itself."""
-    died_url, died_seq = _state['page_url'], _state['seq']
-    _state['producer_died'] = {'url': died_url, 'seq': died_seq,
-                               'detail': detail, 'via': via}
+    died_url, died_seq = gf.redact_url(_state['page_url']), _state['seq']
+    _state['producer_died'] = {
+        'url': died_url, 'seq': died_seq,
+        'detail': detail, 'via': via,
+        'ts': gt.now_ts() if gt is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'at': time.time(),
+        'bridge_epoch': _BRIDGE_INFO['epoch'],
+    }
     _state['last_error'] = f'GLAZYR_PRODUCER_DEAD: {detail}'
     _trace_health({'status': 'dead', 'via': via, 'detail': detail})
     _state['apc'] = None
@@ -404,6 +533,7 @@ def _drop_dead_state(detail, via):
     _state['page_url'] = ''
     _state['page_title'] = ''
     _state['last_served'] = None
+    _state['session_last_served'].clear()
     _state['probe_cache'] = (0.0, None)
     _state['epoch'] = None
     _state['overlay'] = {}
@@ -463,6 +593,7 @@ def _guard_state_fresh():
     except Exception as e:
         _state['last_error'] += f'; respawn failed: {e}'
         _trace_outcome(rn, 'asserted', status='error',
+                       error_class='relaunch_failed',
                        error=f'respawn failed: {e}')
     return msg + ' A fresh browser has been launched; call glazyr_navigate to continue.'
 
@@ -509,7 +640,7 @@ CAPABILITIES = {
                'target.id', 'target.id_scope', 'target.sig', 'value',
                'value_redacted', 'outcome.navigated', 'outcome.method',
                'outcome.new_url', 'outcome.new_doc_key', 'outcome.new_state',
-               'outcome.error', 'continues', 'totals'],
+               'outcome.error', 'outcome.error_class', 'continues', 'totals'],
 }
 # The current producer never reports form values back, so a fill can
 # never be observed: every type outcome is asserted for its whole life
@@ -583,6 +714,8 @@ def _epoch_of(pid):
         return f'{pid}.{start}'
     except Exception:
         return None
+
+_BRIDGE_INFO = {'started_at': time.time(), 'epoch': _epoch_of(os.getpid())}
 
 
 def _doc_key_str(dk):
@@ -785,11 +918,38 @@ def _trace_action(action, cause='agent', **fields):
     return _emit('action', 'asserted', **f)
 
 
+def _classify_error(err_text, default='error'):
+    t = (err_text or '').lower()
+    if 'scheme_rejected' in t or 'unsupported url scheme' in t:
+        return 'scheme_rejected'
+    if 'producer_dead' in t or 'browser died' in t:
+        return 'producer_dead'
+    if 'click intercepted' in t or 'intercepted by' in t:
+        return 'click_intercepted'
+    if 'not visible' in t or 'hidden' in t:
+        return 'not_visible'
+    if ('stale' in t or 'detached' in t or 'not in current page state' in t
+            or 'no longer resolves' in t or 'previous load of this page' in t):
+        return 'stale_node'
+    if 'did not land' in t or 'unconfirmed' in t or 'navigation' in t:
+        return 'navigation_failed'
+    if 'no geometry' in t or 'zero box' in t:
+        return 'no_geometry'
+    if 'respawn failed' in t or 'relaunch' in t:
+        return 'relaunch_failed'
+    if 'websocket' in t or 'cdp' in t or 'timeout' in t:
+        return 'cdp_error'
+    return default
+
+
 @_trace_safe()
 def _trace_outcome(ref, provenance, **outcome):
     if ref is None:
         return None
-    return _emit('action_outcome', provenance, ref=ref, outcome=outcome)
+    oc = {k: v for k, v in outcome.items() if v is not None}
+    if oc.get('status') == 'error' and not oc.get('error_class'):
+        oc['error_class'] = _classify_error(oc.get('error', ''))
+    return _emit('action_outcome', provenance, ref=ref, outcome=oc)
 
 
 @_trace_safe(default=lambda node_id, *a, **k: {'desc': f'node {node_id}', 'requested_id': node_id})
@@ -879,11 +1039,104 @@ def _nav_outcome(ref, old_doc):
 
 
 # ---------- browser + CDP ----------
-def _kill_shells():
+def _resident_suffix():
+    return '' if CDP_PORT == 9224 else f'-{CDP_PORT}'
+
+
+def _kill_record_path():
+    return os.path.join(_glazyr_home(), f'kill_record{_resident_suffix()}.json')
+
+
+def _write_kill_record(reason, killed_pids=None, browser_pids=None):
+    """Atomically write a verifiable kill record under GLAZYR_HOME (#3)."""
+    try:
+        home = _glazyr_home()
+        os.makedirs(home, exist_ok=True)
+        kp = list(killed_pids or [])
+        bp = list(browser_pids or [])
+        confirmed = all(bool(x.get('confirmed_dead')) for x in kp + bp)
+        rec = {
+            'version': VERSION,
+            'ts': gt.now_ts() if gt is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'writer_pid': os.getpid(),
+            'cdp_port': CDP_PORT,
+            'reason': reason,
+            'killed_pids': kp,
+            'browser_pids': bp,
+            'confirmed': confirmed,
+        }
+        path = _kill_record_path()
+        tmp = f'{path}.tmp.{os.getpid()}'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(rec, f, indent=2)
+            f.write('\n')
+        os.replace(tmp, path)
+        return rec
+    except Exception:
+        return None
+
+
+def _read_kill_record():
+    """Read and live-verify the latest kill record for this home/port (#3)."""
+    path = _kill_record_path()
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            rec = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    still_alive = []
+    for entry in (rec.get('killed_pids') or []) + (rec.get('browser_pids') or []):
+        pid = entry.get('pid')
+        if pid and _pid_alive(pid):
+            rec_epoch = entry.get('epoch')
+            cur_epoch = _epoch_of(pid)
+            if rec_epoch and cur_epoch and rec_epoch != cur_epoch:
+                continue  # PID was reused by a newer process
+            args = _cmdline_args(pid)
+            if any('glazyr_mcp' in a or 'headless_shell' in a for a in args):
+                still_alive.append(pid)
+    rec['still_alive'] = still_alive
+    rec['verified_dead'] = bool(rec.get('confirmed')) and not still_alive
+    return rec
+
+
+def _other_bridge_owns_port():
+    """True if another live glazyr_mcp process owns CDP_PORT and CDP answers."""
+    my_pid = os.getpid()
+    owners = []
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
+            continue
+        pid = int(p)
+        if pid == my_pid or not _pid_alive(pid):
+            continue
+        args = _cmdline_args(pid)
+        if not any('glazyr_mcp' in a for a in args):
+            continue
+        try:
+            env = open(f'/proc/{pid}/environ', 'rb').read().split(b'\x00')
+            port = 9224
+            for item in env:
+                if item.startswith(b'GLAZYR_CDP_PORT=') or item.startswith(b'GLAZYR_DEBUG_PORT='):
+                    port = int(item.split(b'=', 1)[1].decode('utf-8', 'ignore').strip())
+                    break
+            if port == CDP_PORT:
+                owners.append(pid)
+        except Exception:
+            continue
+    return bool(owners) and bool(_cdp_targets())
+
+def _kill_shells(reason=None):
     # v0.3.2: kill by exact PID from a /proc scan (no pkill -f pattern
     # matching - the pattern can hit unrelated processes, and house
-    # discipline is PID-only).
-    for pid in _shell_pids():
+    # discipline is PID-only). v0.3.6 (#4): scoped strictly to CDP_PORT.
+    # v0.3.7: never kill another live bridge's browser when CDP answers.
+    if _state.get('browser') is None and _other_bridge_owns_port():
+        return
+    victims = _shell_pids()
+    for pid in victims:
         try:
             os.kill(pid, 9)
         except Exception:
@@ -894,6 +1147,11 @@ def _kill_shells():
         time.sleep(0.3)
     _state['ws'] = None
     _state['bound_target'] = None
+    _state['dom_enabled_ws'] = None
+    if reason and victims:
+        bp = [{'pid': pid, 'epoch': _epoch_of(pid), 'role': 'browser', 'signal': 'SIGKILL',
+               'confirmed_dead': not _pid_alive(pid)} for pid in victims]
+        _write_kill_record(reason, browser_pids=bp)
 
 def _start_browser():
     _state['browser'] = subprocess.Popen(
@@ -1003,6 +1261,7 @@ def cdp_send(method, params=None):
         except Exception as e:
             _state['ws'] = None
             _state['bound_target'] = None
+            _state['dom_enabled_ws'] = None
             _state['last_error'] = f'{method}: {type(e).__name__}: {e}'
             if attempt == 2:
                 raise
@@ -1012,6 +1271,88 @@ def cdp_send(method, params=None):
 def cdp(method, params=None):
     """One CDP round trip. Returns 'result' dict (default empty dict)."""
     return cdp_send(method, params).get('result', {})
+
+def _ensure_dom_enabled():
+    ws = cdp_ws()
+    if _state.get('dom_enabled_ws') is not ws:
+        cdp('DOM.enable')
+        _state['dom_enabled_ws'] = ws
+    return ws
+
+
+def _get_form_meta():
+    """Lazily fetch DOM attributes missing from the APC proto for FORM
+    (method) and FORM_CONTROL (required, maxlength, pattern) via pipelined
+    CDP DOM.describeNode (#7). Cached per (epoch, seq, id(apc)); makes zero
+    CDP calls on pages without forms and degrades safely to {} if CDP is down."""
+    apc = _state['apc']
+    if apc is None:
+        return {}
+    key = (_state['epoch'], _state['seq'], id(apc))
+    if _state.get('form_meta_key') == key:
+        return _state['form_meta']
+    targets = []
+    for did, node in _state['nodes'].items():
+        t = T.get(node.content_attributes.attribute_type)
+        if t == 'FORM':
+            targets.append((did, 'FORM'))
+        elif t == 'FORM_CONTROL':
+            fc = node.content_attributes.form_control_data
+            fct = cq.FormControlType.Name(fc.form_control_type)
+            if 'FIELDSET' not in fct and 'BUTTON' not in fct:
+                targets.append((did, 'FORM_CONTROL'))
+    if not targets:
+        _state['form_meta_key'] = key
+        _state['form_meta'] = {}
+        return {}
+    meta = {}
+    try:
+        ws = _ensure_dom_enabled()
+        pending = {}
+        for did, kind in targets[:200]:
+            _state['cdp_id'] += 1
+            mid = _state['cdp_id']
+            pending[mid] = (did, kind)
+            ws.send(json.dumps({
+                'id': mid,
+                'method': 'DOM.describeNode',
+                'params': {'backendNodeId': did},
+            }))
+        deadline = time.time() + 5.0
+        while pending and time.time() < deadline:
+            msg = json.loads(ws.recv())
+            mid = msg.get('id')
+            if mid not in pending:
+                continue
+            did, kind = pending.pop(mid)
+            attrs_list = (msg.get('result', {}).get('node', {}) or {}).get('attributes') or []
+            attrs = {}
+            for i in range(0, len(attrs_list) - 1, 2):
+                attrs[attrs_list[i].lower()] = attrs_list[i + 1]
+            if kind == 'FORM':
+                method = (attrs.get('method') or 'GET').strip().upper() or 'GET'
+                meta[did] = {'method': method}
+            else:
+                entry = {}
+                if 'required' in attrs:
+                    entry['required'] = True
+                ml = (attrs.get('maxlength') or '').strip()
+                if ml.isdigit():
+                    entry['maxlength'] = int(ml)
+                pat = attrs.get('pattern')
+                if pat:
+                    entry['pattern'] = pat
+                if entry:
+                    meta[did] = entry
+    except Exception:
+        _state['ws'] = None
+        _state['bound_target'] = None
+        _state['dom_enabled_ws'] = None
+        return {}
+    _state['form_meta_key'] = key
+    _state['form_meta'] = meta
+    return meta
+
 
 # ---------- peek ----------
 def page_info():
@@ -1039,7 +1380,251 @@ def _footer(toks, read_ms, level):
     return (f'# glazyr seq={_state["seq"]} level={level} read_ms={read_ms} '
             f'tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}')
 
-def do_peek(level='standard', force=False):
+
+# ---------- delta-peek diffing (v0.3.7 Amendment v2) ----------
+def _node_own_sig(node):
+    """Canonical node signature independent of children for subtree diffing."""
+    a = node.content_attributes
+    t = T.get(a.attribute_type, '?')
+    sig = {'t': t}
+    lbl = (a.label or '').strip()
+    if lbl:
+        sig['l'] = lbl
+    if t == 'TEXT':
+        sig['x'] = a.text_data.text_content or ''
+    elif t == 'ANCHOR':
+        sig['h'] = a.anchor_data.url or ''
+    elif t == 'FORM':
+        sig['a'] = a.form_data.action_url or ''
+    elif t == 'FORM_CONTROL':
+        fc = a.form_control_data
+        val = '<redacted>' if gf.is_credential_control(fc) else (fc.field_value or '')
+        sig['fc'] = [
+            fc.field_name or '',
+            cq.FormControlType.Name(fc.form_control_type),
+            bool(fc.is_checked),
+            bool(fc.is_required),
+            val,
+        ]
+    elif t == 'IMAGE':
+        sig['c'] = a.image_data.image_caption or ''
+    return sig
+
+
+def _index_apc_tree(apc):
+    """Build a lightweight Python index tree with hashes + node counts."""
+    if apc is None:
+        return None
+
+    def walk(n):
+        a = n.content_attributes
+        did = a.common_ancestor_dom_node_id
+        t = T.get(a.attribute_type, '?')
+        lbl = (a.label or '').strip()
+        own_raw = json.dumps(_node_own_sig(n), sort_keys=True, ensure_ascii=False)
+        own_h = hashlib.sha256(own_raw.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
+        h = hashlib.sha256()
+        h.update(own_h.encode())
+        cnt = 1
+        children = []
+        for c in n.children_nodes:
+            ch = walk(c)
+            h.update(ch['sub'].encode())
+            cnt += ch['count']
+            children.append(ch)
+        return {'node': n, 'did': did, 't': t, 'label': lbl, 'own': own_h,
+                'sub': h.hexdigest()[:16], 'count': cnt, 'children': children}
+
+    return walk(apc.root_node)
+
+
+def _node_brief(node):
+    """Human-readable label for a node in delta summaries and removal lines."""
+    a = node.content_attributes
+    did = a.common_ancestor_dom_node_id
+    t = T.get(a.attribute_type, '?')
+    lbl = (a.label or '').strip()
+    txt = ' '.join((gf.node_text(node) or gf.subtree_text(node, 60)).split())[:60]
+    prefix = f'[{did}] ' if did else ''
+    tlow = t.lower()
+    if t == 'ANCHOR':
+        href = a.anchor_data.url or ''
+        return f"{prefix}link {txt!r}" + (f" -> {href[:60]}" if href else "")
+    if t == 'FORM_CONTROL':
+        name = a.form_control_data.field_name or ''
+        return f"{prefix}input {name or lbl or txt!r}"
+    if lbl:
+        return f"{prefix}{tlow} {lbl!r}"
+    if txt:
+        return f"{prefix}{tlow} {txt!r}"
+    return f"{prefix}{tlow}"
+
+
+def _diff_apc_subtrees(old_apc, new_apc):
+    """Diff old_apc vs new_apc at subtree granularity.
+    Returns (added_nodes, modified_nodes, removed_nodes, counts, containers)
+    where added_nodes/modified_nodes are lists of (container_desc, new_node)
+    and removed_nodes is list of (container_desc, old_node)."""
+    oroot = _index_apc_tree(old_apc)
+    nroot = _index_apc_tree(new_apc)
+    added = []
+    modified = []
+    removed = []
+    counts = {'added': 0, 'removed': 0, 'modified': 0, 'total': nroot['count']}
+    containers = []
+
+    def note_container(desc):
+        if desc and desc not in containers:
+            containers.append(desc)
+
+    def rec(ore, nre, parent_desc):
+        if ore['sub'] == nre['sub']:
+            return
+        nn = nre['node']
+        cur_desc = parent_desc
+        if nre['t'] != 'ROOT':
+            if nre['label'] or nre['t'] in ('FORM', 'HEADING'):
+                cur_desc = _node_brief(nn)
+            elif not cur_desc:
+                cur_desc = _node_brief(nn)
+
+        # Atomic / leaf / merged-without-controls nodes: treat as single modified unit
+        is_atomic = nre['t'] in ('TEXT', 'ANCHOR', 'FORM_CONTROL', 'HEADING', 'IMAGE')
+        if not is_atomic and nre['t'] in gf.MERGE_TYPES and not gf.subtree_has(nn, {'FORM_CONTROL', 'ANCHOR'}):
+            is_atomic = True
+        if is_atomic or (not ore['children'] and not nre['children']):
+            counts['modified'] += 1
+            modified.append((cur_desc or 'root', nn))
+            note_container(cur_desc or 'root')
+            return
+
+        old_ch = ore['children']
+        new_ch = nre['children']
+        matched_o = set()
+        matched_n = set()
+        pairs = []
+
+        # Pass 1: match by unique non-zero DOM node id
+        o_by_did = {}
+        for idx, oc in enumerate(old_ch):
+            d = oc['did']
+            if d:
+                o_by_did.setdefault(d, []).append(idx)
+        for j, nc in enumerate(new_ch):
+            d = nc['did']
+            if d and len(o_by_did.get(d, [])) == 1:
+                i = o_by_did[d][0]
+                if i not in matched_o:
+                    matched_o.add(i)
+                    matched_n.add(j)
+                    pairs.append((i, j))
+
+        # Pass 2: match remaining by exact subtree_hash (in order)
+        o_by_sub = {}
+        for i, oc in enumerate(old_ch):
+            if i not in matched_o:
+                o_by_sub.setdefault(oc['sub'], []).append(i)
+        for j, nc in enumerate(new_ch):
+            if j in matched_n:
+                continue
+            cand = o_by_sub.get(nc['sub'])
+            if cand:
+                i = cand.pop(0)
+                matched_o.add(i)
+                matched_n.add(j)
+                pairs.append((i, j))
+
+        # Pass 3: match remaining structural containers by (tname, label) or unique structural type
+        o_by_lbl = {}
+        for i, oc in enumerate(old_ch):
+            if i in matched_o:
+                continue
+            if oc['t'] in ('ROOT', 'CONTAINER', 'FORM', 'LIST', 'TABLE', 'PARAGRAPH', 'LIST_ITEM', 'TABLE_ROW', 'TABLE_CELL'):
+                o_by_lbl.setdefault((oc['t'], oc['label']), []).append(i)
+        for j, nc in enumerate(new_ch):
+            if j in matched_n:
+                continue
+            if nc['t'] in ('ROOT', 'CONTAINER', 'FORM', 'LIST', 'TABLE', 'PARAGRAPH', 'LIST_ITEM', 'TABLE_ROW', 'TABLE_CELL'):
+                cand = o_by_lbl.get((nc['t'], nc['label']))
+                if cand and (nc['label'] or len(cand) == 1):
+                    i = cand.pop(0)
+                    matched_o.add(i)
+                    matched_n.add(j)
+                    pairs.append((i, j))
+
+        # Account for removed and added child subtrees
+        for i, oc in enumerate(old_ch):
+            if i not in matched_o:
+                counts['removed'] += oc['count']
+                removed.append((cur_desc or 'root', oc['node']))
+                note_container(cur_desc or 'root')
+        for j, nc in enumerate(new_ch):
+            if j not in matched_n:
+                counts['added'] += nc['count']
+                c_desc = _node_brief(nc['node']) if (nc['label'] or nc['t'] in ('FORM', 'CONTAINER')) else (cur_desc or 'root')
+                added.append((c_desc, nc['node']))
+                note_container(c_desc)
+
+        if ore['own'] != nre['own'] and not any(old_ch[i]['sub'] != new_ch[j]['sub'] for i, j in pairs) and not added and not removed:
+            counts['modified'] += 1
+            modified.append((cur_desc or 'root', nn))
+            note_container(cur_desc or 'root')
+
+        for i, j in sorted(pairs, key=lambda p: p[1]):
+            rec(old_ch[i], new_ch[j], cur_desc)
+
+    rec(oroot, nroot, 'root')
+    return added, modified, removed, counts, containers
+
+
+def _build_delta_peek(sess_last, level, overlay, form_meta):
+    """Try building a delta-peek response against sess_last['apc'].
+    Returns (text, delta_meta) or (None, None) if full peek is required."""
+    old_apc = sess_last.get('apc')
+    new_apc = _state.get('apc')
+    if old_apc is None or new_apc is None:
+        return None, None
+    added, modified, removed, counts, containers = _diff_apc_subtrees(old_apc, new_apc)
+    changed = counts['added'] + counts['removed'] + counts['modified']
+    total = counts['total']
+    if changed == 0:
+        return None, None
+    if total <= 0 or changed > 0.10 * total:
+        return None, None
+
+    since_seq = sess_last['seq']
+    lines = []
+    hdr = _header()
+    if hdr:
+        lines.append(hdr)
+    cont_str = ', '.join(containers[:5]) if containers else 'root'
+    if len(containers) > 5:
+        cont_str += f', +{len(containers) - 5} more'
+    pct = round(100.0 * changed / total, 1)
+    lines.append(
+        f'# delta seq={_state["seq"]} (since seq {since_seq}): '
+        f'+{counts["added"]} added, -{counts["removed"]} removed, '
+        f'~{counts["modified"]} modified ({changed}/{total} nodes, {pct}%) '
+        f'in: {cont_str}'
+    )
+
+    f = gf.Filter(new_apc, level, overlay, form_meta=form_meta)
+    for _cdesc, node in added + modified:
+        did = node.content_attributes.common_ancestor_dom_node_id
+        hint = (f.control_labels.get(did)
+                if T.get(node.content_attributes.attribute_type) == 'FORM_CONTROL'
+                else None)
+        f.rec(node, 0, label_hint=hint)
+    if f.lines:
+        lines.extend(f.lines)
+
+    for _cdesc, old_node in removed:
+        lines.append(f'- removed: {_node_brief(old_node)}')
+
+    lines.append(f'delta since seq {since_seq} — pass force=true for the full page.')
+    return '\n'.join(lines), counts
+
+def do_peek(level='standard', force=False, record_stub=True):
     ensure_browser()
     if not refresh_apc():
         msg = 'Glazyr: no page state yet. Navigate somewhere first.'
@@ -1050,18 +1635,63 @@ def do_peek(level='standard', force=False):
         _trace_read(level=level, error=err,
                     provenance=_guard_error_provenance())
         return err
+    sid = _cur_session()
+    hashes, _ = _state_digests()
+    state_hash = hashes['state'] if hashes else None
+    sess_last = _state['session_last_served'].get(sid)
     key = (_state['seq'], level, _state['overlay_version'])
-    if not force and level != 'none' and _state['last_served'] == key:
-        stub = (_header() +
-                f'\n# unchanged seq={_state["seq"]} level={level}: state is '
-                f'identical to the previous read. Pass force=true to resend.')
+    same_doc = (sess_last is not None and sess_last.get('doc_key') == _state['doc_key'])
+    if (not force and level != 'none' and same_doc
+            and state_hash is not None
+            and sess_last.get('state_hash') == state_hash
+            and sess_last.get('level') == level
+            and sess_last.get('overlay_version') == _state['overlay_version']):
+        since_seq = sess_last['seq']
+        hdr = _header()
+        msg = (f'# no change since seq {since_seq} (current seq={_state["seq"]} '
+               f'level={level}): state is identical to the previous read. '
+               f'Pass force=true to resend.')
+        stub = f'{hdr}\n{msg}' if hdr else msg
         toks = count_tokens(stub)
         _state['tokens_served'] += toks
+        _state['last_error'] = None
         _trace_read(level=level, stub=True, toks=toks)
         return stub + f'\n# glazyr tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}'
+
     t0 = time.perf_counter()
     overlay = _state['overlay'] if level != 'none' else None
-    text, _st = gf.serialize(_state['apc'], level, overlay)
+    form_meta = _get_form_meta()
+
+    if (not force and level != 'none' and same_doc
+            and state_hash is not None
+            and sess_last.get('state_hash') != state_hash
+            and sess_last.get('level') == level
+            and sess_last.get('overlay_version') == _state['overlay_version']):
+        delta_text, _dcounts = _build_delta_peek(sess_last, level, overlay, form_meta)
+        if delta_text is not None:
+            read_ms = round((time.perf_counter() - t0) * 1000)
+            toks = count_tokens(delta_text)
+            _state['tokens_served'] += toks
+            _state['reads'] += 1
+            _state['last_error'] = None
+            if record_stub:
+                _state['last_served'] = key
+                _state['session_last_served'][sid] = {
+                    'doc_key': _state['doc_key'],
+                    'state_hash': state_hash,
+                    'seq': _state['seq'],
+                    'level': level,
+                    'overlay_version': _state['overlay_version'],
+                    'apc': _state['apc'],
+                }
+            else:
+                _state['last_served'] = None
+                _state['session_last_served'].pop(sid, None)
+            _mark_served()
+            _trace_read(level=level, toks=toks, read_ms=read_ms)
+            return delta_text + '\n' + _footer(toks, read_ms, level)
+
+    text, _st = gf.serialize(_state['apc'], level, overlay, form_meta=form_meta)
     read_ms = round((time.perf_counter() - t0) * 1000)
     hdr = _header()
     if hdr:
@@ -1069,8 +1699,25 @@ def do_peek(level='standard', force=False):
     toks = count_tokens(text)
     _state['tokens_served'] += toks
     _state['reads'] += 1
+    _state['last_error'] = None
     if level != 'none':
-        _state['last_served'] = key
+        if record_stub:
+            _state['last_served'] = key
+            _state['session_last_served'][sid] = {
+                'doc_key': _state['doc_key'],
+                'state_hash': state_hash,
+                'seq': _state['seq'],
+                'level': level,
+                'overlay_version': _state['overlay_version'],
+                'apc': _state['apc'],
+            }
+            if len(_state['session_last_served']) > 64:
+                oldest = next(iter(_state['session_last_served']))
+                if oldest != sid:
+                    _state['session_last_served'].pop(oldest, None)
+        else:
+            _state['last_served'] = None
+            _state['session_last_served'].pop(sid, None)
         _mark_served()
     _trace_read(level=level, toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, level)
@@ -1116,6 +1763,7 @@ def page_summary():
     toks = count_tokens(text)
     _state['tokens_served'] += toks
     _state['reads'] += 1
+    _state['last_error'] = None
     _mark_served()
     _trace_read(scope='summary', toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, 'summary')
@@ -1216,36 +1864,225 @@ def _click_node(node):
     cdp('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1})
     return None
 
+def _base_href(url):
+    if not url:
+        return ''
+    try:
+        p = urlparse(url)
+        return f'{p.scheme}://{p.netloc}{p.path}'.rstrip('/')
+    except Exception:
+        return url
+
+
+def _intended_sig_for(node_id):
+    """Look up the signature the agent meant for node_id from current state,
+    served_history (current URL), or prev_sigs."""
+    if node_id in _state['sigs']:
+        return _state['sigs'][node_id]
+    for e in reversed(_state['served_history']):
+        if e['url'] == _state['page_url'] and node_id in e['sigs']:
+            return e['sigs'][node_id]
+    if node_id in _state['prev_sigs']:
+        return _state['prev_sigs'][node_id]
+    for e in reversed(_state['served_history']):
+        if node_id in e['sigs']:
+            return e['sigs'][node_id]
+    return None
+
+
+def _rematch_for_click(sig, stale_id, exclude_ids=None):
+    """Re-match a stale/detached click target in the refreshed tree (#1).
+    Tries exact signature first, then role/type + text (or base_href + text,
+    or label/name). Requires a unique match so we never click blind."""
+    if not sig:
+        return None, None
+    exclude = set(exclude_ids or ())
+    cand = {did: s for did, s in _state['sigs'].items() if did not in exclude}
+
+    # 1. Exact signature match
+    exact = [did for did, s in cand.items() if s == sig]
+    if len(exact) == 1:
+        nid = exact[0]
+        return _state['nodes'][nid], (
+            f'# note: node {stale_id} was stale/detached; re-peeked and '
+            f're-matched to [{nid}] by exact signature.')
+
+    t = sig.get('type')
+    txt = (sig.get('text') or '').strip()
+    lbl = (sig.get('label') or '').strip()
+    href = sig.get('href') or ''
+    name = sig.get('name') or ''
+    fctype = sig.get('fctype') or ''
+
+    # 2. Same type + text (+ fctype for controls)
+    if txt and len(txt) >= 2:
+        m = [did for did, s in cand.items()
+             if s.get('type') == t
+             and (not fctype or s.get('fctype') == fctype)
+             and (s.get('text') or '').strip() == txt]
+        if len(m) == 1:
+            nid = m[0]
+            return _state['nodes'][nid], (
+                f'# note: node {stale_id} was stale/detached; re-peeked and '
+                f're-matched to [{nid}] by role/text ({txt!r}).')
+        if len(m) > 1 and href:
+            bh = _base_href(href)
+            m2 = [did for did in m if _base_href(cand[did].get('href', '')) == bh]
+            if len(m2) == 1:
+                nid = m2[0]
+                return _state['nodes'][nid], (
+                    f'# note: node {stale_id} was stale/detached; re-peeked and '
+                    f're-matched to [{nid}] by role/text/href ({txt!r}).')
+
+    # 3. Same type + label (+ fctype)
+    if lbl:
+        m = [did for did, s in cand.items()
+             if s.get('type') == t
+             and (not fctype or s.get('fctype') == fctype)
+             and (s.get('label') or '').strip() == lbl]
+        if len(m) == 1:
+            nid = m[0]
+            return _state['nodes'][nid], (
+                f'# note: node {stale_id} was stale/detached; re-peeked and '
+                f're-matched to [{nid}] by role/label ({lbl!r}).')
+
+    # 4. Same type + base_href (when tracking query params changed on re-render)
+    if href:
+        bh = _base_href(href)
+        m = [did for did, s in cand.items()
+             if s.get('type') == t and _base_href(s.get('href', '')) == bh]
+        if len(m) == 1:
+            nid = m[0]
+            return _state['nodes'][nid], (
+                f'# note: node {stale_id} was stale/detached; re-peeked and '
+                f're-matched to [{nid}] by href.')
+
+    # 5. Same form control name + fctype
+    if name and fctype:
+        m = [did for did, s in cand.items()
+             if s.get('type') == t and s.get('fctype') == fctype and s.get('name') == name]
+        if len(m) == 1:
+            nid = m[0]
+            return _state['nodes'][nid], (
+                f'# note: node {stale_id} was stale/detached; re-peeked and '
+                f're-matched to [{nid}] by field name ({name!r}).')
+
+    return None, None
+
+
 def _click_with_fallback(node, node_id):
-    """Click a node using layout geometry (normal mouse event path).
-    When geometry lookup fails (or returns an empty/zero box), fall back in order:
-      1. Scroll into view + retry geometry once (scrollIntoViewIfNeeded / JS scrollIntoView).
-      2. DOM click: resolve node to its DOM element and invoke HTMLElement.click().
-      3. Form submit: if node is a submit control inside a form and step 2 somehow no-ops,
-         call form.requestSubmit() on the owning form.
-    Returns (error, method): (None, 'mouse' | 'dom_click' | 'form_submit')
-    on success - the method that actually effected the click (v0.3.4,
-    for the trace outcome) - or (an informative error string naming
-    what was tried, None)."""
+    """Click a node using live DOM verification + layout geometry (mouse
+    event path), with fallback chain (scroll+retry -> DOM click -> form submit).
+    Returns (error, error_class, method): (None, None, 'mouse' | 'dom_click'
+    | 'form_submit') on success, or (error_str, error_class, None) on failure."""
+    real_id = node.content_attributes.common_ancestor_dom_node_id
+    oid = None
+    if real_id:
+        _ensure_dom_enabled()
+        res = cdp_send('DOM.resolveNode', {'backendNodeId': real_id})
+        if 'error' in res or not res.get('result', {}).get('object', {}).get('objectId'):
+            err_msg = res.get('error', {}).get('message', 'not found')
+            return (f'target node {node_id} (DOM {real_id}) is stale/detached '
+                    f'at click time ({err_msg})'), 'stale_node', None
+        oid = res['result']['object']['objectId']
+        probe_js = """function() {
+            if (!this.isConnected) return {connected: false};
+            const el = (this.nodeType === 1) ? this : this.parentElement;
+            if (!el || !el.isConnected) return {connected: false};
+            const st = (typeof getComputedStyle === 'function') ? getComputedStyle(el) : null;
+            const hidden = !!(st && (st.display === 'none' || st.visibility === 'hidden'));
+            let rect = null;
+            if (typeof el.getBoundingClientRect === 'function') {
+                const r = el.getBoundingClientRect();
+                rect = {left: r.left, top: r.top, width: r.width, height: r.height};
+            }
+            let intercepted = false;
+            let blocker = null;
+            if (!hidden && rect && rect.width > 0 && rect.height > 0) {
+                const cx = rect.left + rect.width / 2;
+                const cy = rect.top + rect.height / 2;
+                if (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight) {
+                    const hit = document.elementFromPoint(cx, cy);
+                    const isLabelFor = hit && hit.tagName === 'LABEL' && el.id && hit.htmlFor === el.id;
+                    if (hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !isLabelFor) {
+                        intercepted = true;
+                        blocker = (hit.tagName || '') + (hit.id ? '#' + hit.id : '');
+                    }
+                }
+            }
+            return {connected: true, hidden: hidden, intercepted: intercepted,
+                    blocker: blocker, rect: rect, vw: window.innerWidth, vh: window.innerHeight};
+        }"""
+        probe = cdp_send('Runtime.callFunctionOn', {
+            'objectId': oid,
+            'functionDeclaration': probe_js,
+            'returnByValue': True,
+        })
+        live_info = probe.get('result', {}).get('result', {}).get('value')
+        if isinstance(live_info, dict):
+            if not live_info.get('connected', True):
+                return (f'target node {node_id} (DOM {real_id}) is detached '
+                        f'from the live DOM'), 'stale_node', None
+            if live_info.get('hidden'):
+                return (f'target node {node_id} (DOM {real_id}) is not visible '
+                        f'(hidden by CSS)'), 'not_visible', None
+            rect = live_info.get('rect')
+            vw = live_info.get('vw') or 1280
+            vh = live_info.get('vh') or 1024
+            if rect and rect.get('width', 0) > 0 and rect.get('height', 0) > 0:
+                cx = rect['left'] + rect['width'] / 2
+                cy = rect['top'] + rect['height'] / 2
+                if 0 <= cx <= vw and 0 <= cy <= vh:
+                    if not live_info.get('intercepted'):
+                        cdp('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': cx, 'y': cy})
+                        cdp('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': cx, 'y': cy, 'button': 'left', 'clickCount': 1})
+                        cdp('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': cx, 'y': cy, 'button': 'left', 'clickCount': 1})
+                        return None, None, 'mouse'
+                    recheck_js = """function() {
+                        const el = (this.nodeType === 1) ? this : this.parentElement;
+                        if (!el || !el.isConnected) return {connected: false};
+                        try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+                        const r = el.getBoundingClientRect();
+                        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+                        const hit = (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight)
+                            ? document.elementFromPoint(cx, cy) : null;
+                        const isLabelFor = hit && hit.tagName === 'LABEL' && el.id && hit.htmlFor === el.id;
+                        const blocked = !!(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !isLabelFor);
+                        return {connected: true, blocked: blocked,
+                                blocker: blocked ? ((hit.tagName || '') + (hit.id ? '#' + hit.id : '')) : null,
+                                cx: cx, cy: cy, w: r.width, h: r.height, vw: window.innerWidth, vh: window.innerHeight};
+                    }"""
+                    rc = cdp_send('Runtime.callFunctionOn', {
+                        'objectId': oid, 'functionDeclaration': recheck_js, 'returnByValue': True,
+                    }).get('result', {}).get('result', {}).get('value')
+                    if isinstance(rc, dict):
+                        if not rc.get('connected', True):
+                            return f'target node {node_id} (DOM {real_id}) detached during scroll', 'stale_node', None
+                        if rc.get('blocked'):
+                            return (f'click intercepted by {rc.get("blocker") or "overlay"} '
+                                    f'covering node {node_id}'), 'click_intercepted', None
+                        if rc.get('w', 0) > 0 and rc.get('h', 0) > 0 and 0 <= rc.get('cx', -1) <= rc.get('vw', 1280) and 0 <= rc.get('cy', -1) <= rc.get('vh', 1024):
+                            cdp('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': rc['cx'], 'y': rc['cy']})
+                            cdp('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': rc['cx'], 'y': rc['cy'], 'button': 'left', 'clickCount': 1})
+                            cdp('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': rc['cx'], 'y': rc['cy'], 'button': 'left', 'clickCount': 1})
+                            return None, None, 'mouse'
+
     normal_err = _click_node(node)
     if normal_err is None:
-        return None, 'mouse'
+        return None, None, 'mouse'
 
-    # Geometry lookup failed or zero box. Enter fallback chain.
-    real_id = node.content_attributes.common_ancestor_dom_node_id
     if not real_id:
-        return 'node has no geometry to click and no DOM id to resolve', None
+        return 'node has no geometry to click and no DOM id to resolve', 'no_geometry', None
 
-    # Resolve node to its DOM element via CDP
-    cdp('DOM.enable')
-    cdp('DOM.getDocument', {'depth': 1})
-    res = cdp_send('DOM.resolveNode', {'backendNodeId': real_id})
-    if 'error' in res or not res.get('result', {}).get('object', {}).get('objectId'):
-        err_msg = res.get('error', {}).get('message', 'not found')
-        return (f'target node {node_id} (DOM {real_id}) no longer resolves in the page '
-                f'at click time ({err_msg}); peek again and use a fresh id'), None
-
-    oid = res['result']['object']['objectId']
+    if not oid:
+        _ensure_dom_enabled()
+        cdp('DOM.getDocument', {'depth': 1})
+        res = cdp_send('DOM.resolveNode', {'backendNodeId': real_id})
+        if 'error' in res or not res.get('result', {}).get('object', {}).get('objectId'):
+            err_msg = res.get('error', {}).get('message', 'not found')
+            return (f'target node {node_id} (DOM {real_id}) no longer resolves in the page '
+                    f'at click time ({err_msg}); peek again and use a fresh id'), 'stale_node', None
+        oid = res['result']['object']['objectId']
 
     # Step 1: Scroll into view + retry geometry once
     step1_js = """function() {
@@ -1296,7 +2133,7 @@ def _click_with_fallback(node, node_id):
             cdp('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
             cdp('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1})
             cdp('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1})
-            return None, 'mouse'
+            return None, None, 'mouse'
 
     if scroll_err:
         scroll_fail_desc = f'scroll error: {scroll_err}'
@@ -1375,7 +2212,7 @@ def _click_with_fallback(node, node_id):
     if not isinstance(s2_data, dict):
         ex = call2.get('result', {}).get('exceptionDetails', {}).get('exception', {}).get('description')
         err_msg = ex or call2.get('error', {}).get('message', 'DOM click evaluation failed')
-        return f'no geometry; scroll+retry failed ({scroll_fail_desc}); DOM click raised {err_msg}', None
+        return f'no geometry; scroll+retry failed ({scroll_fail_desc}); DOM click raised {err_msg}', 'no_geometry', None
 
     click_ok = s2_data.get('clickOk', False)
     click_err = s2_data.get('clickErr')
@@ -1388,14 +2225,38 @@ def _click_with_fallback(node, node_id):
     if click_ok or form_submit_ok:
         # requestSubmit only runs when click() did not fire the form's
         # submit - so a form submit, when it ran, is what effected it.
-        return None, ('form_submit' if form_submit_ok else 'dom_click')
+        return None, None, ('form_submit' if form_submit_ok else 'dom_click')
 
     errors = [f'no geometry; scroll+retry failed ({scroll_fail_desc})']
     if click_err:
         errors.append(f'DOM click raised {click_err}')
     if has_form and is_submit and form_submit_err:
         errors.append(f'form submit raised {form_submit_err}')
-    return '; '.join(errors), None
+    return '; '.join(errors), 'no_geometry', None
+
+def _parse_iso_ts(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _format_ts_age(ts_str, at_epoch=None):
+    now = time.time()
+    t = at_epoch if at_epoch is not None else _parse_iso_ts(ts_str)
+    age_s = max(0, round(now - t)) if t is not None else None
+    ts_disp = ts_str or (
+        time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+        if t is not None else 'unknown')
+    age_disp = f'{age_s}s' if age_s is not None else 'unknown'
+    return ts_disp, age_disp, t
+
 
 @mcp.tool()
 def glazyr_status() -> str:
@@ -1408,11 +2269,12 @@ def glazyr_status() -> str:
     state_ok = refresh_apc()
     url, title = page_info() if state_ok else ('', '')
     lines = ['# glazyr status',
+             f'version: {_package_version()}',
              f'url: {url or "(none)"}',
              f'title: {title or "(none)"}',
              f'seq: {_state["seq"]}',
              f'state_channel (shared memory): {"live" if state_ok else "no state"}',
-             f'command_channel (CDP): {"ok" if cdp_ok else "down"}',
+             f'command_channel (CDP): {"ok" if cdp_ok else "down"} (port {CDP_PORT})',
              f'reads: {_state["reads"]}  tokens_served_total: {_state["tokens_served"]}']
     # v0.2.3: report channel agreement honestly. During the Run 4
     # desync this tool claimed both channels "ok" while they pointed
@@ -1429,7 +2291,8 @@ def glazyr_status() -> str:
             else:
                 lines.append(
                     f'command/state target: DESYNC (commands bound to '
-                    f'{bound.get("url")}, state shows {url})')
+                    f'{gf.redact_url(bound.get("url"))}, state shows '
+                    f'{gf.redact_url(url)})')
         if len(pages) > 1:
             lines.append('# note: multiple page targets open; commands '
                          'bind to the state channel\'s page.')
@@ -1438,10 +2301,6 @@ def glazyr_status() -> str:
     # v0.3.2: producer liveness + resident identity, reported honestly.
     health = producer_health()
     lines.append(f'producer: {health["status"]} ({health["detail"]})')
-    if _state['producer_died']:
-        d = _state['producer_died']
-        lines.append(f'producer_died: at seq {d["seq"]} on '
-                     f'{d["url"] or "(no page)"} - {d["detail"]}')
     res = _state['resident']
     if res:
         lines.append(f'bridge_mode: resident (pid {os.getpid()}, '
@@ -1451,6 +2310,60 @@ def glazyr_status() -> str:
         lines.append('bridge_mode: per-connection (stdio)')
     if _state['last_error']:
         lines.append(f'last_error: {_state["last_error"]}')
+
+    # v0.3.7: Error hygiene — historical records render only with timestamp +
+    # age and explicit historical labeling, separated from current producer
+    # state; prior-bridge-epoch records move to a single trailing history line.
+    hist_block = []
+    history_parts = []
+    if _state['producer_died']:
+        d = _state['producer_died']
+        d_ts, d_age, _ = _format_ts_age(d.get('ts'), d.get('at'))
+        d_epoch = d.get('bridge_epoch')
+        prior_pd = bool(d_epoch and _BRIDGE_INFO['epoch']
+                        and d_epoch != _BRIDGE_INFO['epoch'])
+        msg = (f'producer_died: at seq {d["seq"]} on '
+               f'{d["url"] or "(no page)"} - {d["detail"]} '
+               f'(ts={d_ts}, age={d_age})')
+        if prior_pd:
+            history_parts.append(f'[historical] {msg}')
+        else:
+            hist_block.append(f'producer_died (historical): at seq {d["seq"]} on '
+                              f'{d["url"] or "(no page)"} - {d["detail"]} '
+                              f'(ts={d_ts}, age={d_age})')
+
+    kr = _read_kill_record()
+    if kr:
+        kstat = 'confirmed' if kr.get('verified_dead') else 'unconfirmed'
+        k_ts, k_age, k_t = _format_ts_age(kr.get('ts'))
+        prior_kr = False
+        if kr.get('writer_pid') is not None and kr.get('writer_pid') != os.getpid():
+            prior_kr = True
+        elif kr.get('launcher_pid') is not None:
+            prior_kr = True
+        elif k_t is not None and k_t < _BRIDGE_INFO['started_at']:
+            prior_kr = True
+        else:
+            for entry in (kr.get('killed_pids') or []):
+                if entry.get('role') in ('resident', 'private_bridge'):
+                    if entry.get('epoch') and _BRIDGE_INFO['epoch'] and entry['epoch'] != _BRIDGE_INFO['epoch']:
+                        prior_kr = True
+                        break
+        if prior_kr:
+            history_parts.append(
+                f'[historical] kill_record: {kstat} '
+                f'(ts={k_ts}, age={k_age}, reason={kr.get("reason")})')
+        else:
+            hist_block.append(
+                f'kill_record (historical): {kstat} '
+                f'(ts={k_ts}, age={k_age}, reason={kr.get("reason")})')
+
+    if hist_block:
+        lines.append('')
+        lines.extend(hist_block)
+    if history_parts:
+        lines.append('')
+        lines.append('history: ' + '; '.join(history_parts))
     return '\n'.join(lines)
 
 @mcp.tool()
@@ -1485,7 +2398,8 @@ def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
         return msg
     t0 = time.perf_counter()
     overlay = _state['overlay'] if level != 'none' else None
-    text, _st = gf.serialize_subtree(_state['apc'], node, level, overlay)
+    text, _st = gf.serialize_subtree(_state['apc'], node, level, overlay,
+                                     form_meta=_get_form_meta())
     read_ms = round((time.perf_counter() - t0) * 1000)
     _mark_served()
     hdr = _header()
@@ -1495,6 +2409,7 @@ def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
         text += '\n' + note
     toks = count_tokens(text)
     _state['tokens_served'] += toks
+    _state['last_error'] = None
     _trace_read(scope='subtree', toks=toks, read_ms=read_ms,
                 provenance='inferred' if note else 'observed')
     return text + '\n' + _footer(toks, read_ms, level)
@@ -1518,7 +2433,8 @@ def glazyr_find(query: str, limit: int = 20) -> str:
                     provenance=_guard_error_provenance())
         return err
     t0 = time.perf_counter()
-    matches = gf.find_nodes(_state['apc'], query, limit)
+    form_meta = _get_form_meta()
+    matches = gf.find_nodes(_state['apc'], query, limit, form_meta=form_meta)
     read_ms = round((time.perf_counter() - t0) * 1000)
     _mark_served()
     lines = [_header(), f'# find {query!r}: {len(matches)} match(es)']
@@ -1527,7 +2443,7 @@ def glazyr_find(query: str, limit: int = 20) -> str:
     for n in matches:
         dom = n.content_attributes.common_ancestor_dom_node_id
         rendered = gf.render_node(_state['apc'], n, 'standard',
-                                  _state['overlay'])
+                                  _state['overlay'], form_meta=form_meta)
         if f'[{dom}]' not in rendered:
             tname = T.get(n.content_attributes.attribute_type, '?')
             rendered = f'[{dom}] {tname}\n' + rendered
@@ -1535,6 +2451,7 @@ def glazyr_find(query: str, limit: int = 20) -> str:
     text = '\n'.join(l for l in lines if l)
     toks = count_tokens(text)
     _state['tokens_served'] += toks
+    _state['last_error'] = None
     _trace_read(scope='find', toks=toks, read_ms=read_ms)
     return text + '\n' + _footer(toks, read_ms, 'find')
 
@@ -1580,12 +2497,37 @@ def _navigate_attempt(url, wait_s=45):
             return False
         time.sleep(0.25)
 
+_URL_IN_TEXT = re.compile(r'https?://[^\s\'")\]]+')
+
+def _scrub_urls(text):
+    """Free-form error text (CDP exception messages) can embed a URL.
+    Credential-named query values never leave the bridge in an error:
+    run every URL in the text through redact_url."""
+    if not text:
+        return text
+    return _URL_IN_TEXT.sub(lambda m: gf.redact_url(m.group(0)), text)
+
 def _nav_try(url, ref, wait_s=45):
     """One traced navigate attempt: (landed, error_text)."""
     try:
         return _navigate_attempt(url, wait_s=wait_s), None
     except Exception as e:
-        return False, f'{type(e).__name__}: {e}'
+        return False, _scrub_urls(f'{type(e).__name__}: {e}')
+
+def _validate_nav_url(url):
+    """v0.3.6 (#6): allow only http://, https://, and about:blank.
+    Returns None if valid, or the rejected scheme label string."""
+    u = (url or '').strip()
+    if not u:
+        return 'empty'
+    if u.lower() == 'about:blank':
+        return None
+    parsed = urlparse(u)
+    scheme = (parsed.scheme or '').lower()
+    if scheme in ('http', 'https') and parsed.netloc:
+        return None
+    return scheme or 'missing'
+
 
 @mcp.tool()
 def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> str:
@@ -1601,28 +2543,40 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
     and the navigation retried once; if it still cannot be confirmed,
     the tool returns an explicit error - it never serves the previous
     page as if the navigation had succeeded."""
+    bad_scheme = _validate_nav_url(url)
+    if bad_scheme is not None:
+        safe_url = gf.redact_url(url) if url else ''
+        msg = (f'Glazyr error GLAZYR_SCHEME_REJECTED (scheme_rejected): '
+               f'navigation to unsupported URL scheme {bad_scheme!r} is '
+               f'rejected; only http://, https://, and about:blank are allowed.')
+        _state['last_error'] = f'scheme_rejected: {bad_scheme} ({safe_url})'
+        ref = _trace_action('navigate', url=safe_url)
+        _trace_outcome(ref, 'observed', status='error',
+                       error_class='scheme_rejected', error=msg)
+        return msg
     ensure_browser()
     recovered = False
     ref = _trace_action('navigate', url=gf.redact_url(url))
     landed, exc = _nav_try(url, ref)
     if not landed:
         _state['last_error'] = (
-            f'navigate to {url} unconfirmed (state still shows '
-            f'{_state["page_url"] or "(none)"}); relaunched the '
+            f'navigate to {gf.redact_url(url)} unconfirmed (state '
+            f'still shows {gf.redact_url(_state["page_url"]) or "(none)"}); relaunched the '
             f'browser and retried')
         # A landing not seen within the wait is concluded from a
         # timeout: inferred, every time (TRACE_FORMAT 5.4).
         _trace_outcome(ref, 'asserted' if exc else 'inferred',
-                       status='error',
-                       error=exc or (f'navigate to {url} unconfirmed (state '
-                                     f'still shows '
-                                     f'{_state["page_url"] or "(none)"})'))
+                       status='error', error_class='navigation_failed',
+                       error=exc or (f'navigate to {gf.redact_url(url)} '
+                                     f'unconfirmed (state still shows '
+                                     f'{gf.redact_url(_state["page_url"]) or "(none)"})'))
         rn = _trace_action('relaunch_browser', cause='bridge_recovery')
         try:
             _force_relaunch()
         except Exception as e:
             _trace_outcome(rn, 'asserted', status='error',
-                           error=f'{type(e).__name__}: {e}')
+                           error_class='relaunch_failed',
+                           error=_scrub_urls(f'{type(e).__name__}: {e}'))
             raise
         _trace_outcome(rn, 'asserted', status='ok')
         recovered = True
@@ -1630,22 +2584,28 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
         landed, exc = _nav_try(url, ref, wait_s=30)
         if not landed:
             _state['last_error'] = (
-                f'navigate to {url} failed after a browser relaunch; '
-                f'state shows {_state["page_url"] or "(none)"}')
-            msg = (f'Glazyr: navigation to {url} did not land. The '
-                   f'browser was relaunched and the navigation '
-                   f'retried, but the state channel still shows '
-                   f'{_state["page_url"] or "(no page)"}. Nothing '
+                f'navigate to {gf.redact_url(url)} failed after a '
+                f'browser relaunch; state shows '
+                f'{gf.redact_url(_state["page_url"]) or "(none)"}')
+            msg = (f'Glazyr: navigation to {gf.redact_url(url)} did '
+                   f'not land. The browser was relaunched and the '
+                   f'navigation retried, but the state channel still '
+                   f'shows {gf.redact_url(_state["page_url"]) or "(no page)"}. Nothing '
                    f'from the wrong page was served. Check '
                    f'glazyr_status and try again.')
             _trace_outcome(ref, 'asserted' if exc else 'inferred',
-                           status='error', error=exc or msg)
+                           status='error', error_class='navigation_failed',
+                           error=exc or msg)
             return msg
     _nav_outcome(ref, (_state['nav_evidence'] or {}).get('old_doc'))
     died = _state.pop('death_unreported', None)
     if full:
-        out = do_peek(level, force=True)
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
+        out = do_peek(level, force=True, record_stub=settled)
+        if not settled:
+            out += '\nnote: state may still be settling'
     else:
+        _state['session_last_served'].pop(_cur_session(), None)
         out = page_summary()
     if died:
         # The agent asked to go somewhere new: the navigation stands, on
@@ -1668,15 +2628,27 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
     err = _guard_state_fresh()
     if err:
         ref = _trace_action('click', target=_trace_target(node_id))
-        _trace_outcome(ref, _guard_error_provenance(), status='error', error=err)
+        _trace_outcome(ref, _guard_error_provenance(), status='error',
+                       error_class='producer_dead', error=err)
         return err
+    intended_sig = _intended_sig_for(node_id)
     node, note = resolve_node(node_id)
+    if node is None and intended_sig is not None:
+        # v0.3.6 (#1): stale/missing node -> re-peek once and re-match by text/role
+        cur_seq = _state['seq']
+        refresh_apc()
+        if _state['seq'] == cur_seq:
+            wait_for_new_seq(cur_seq, timeout=1.5)
+        node, note = _rematch_for_click(intended_sig, node_id)
     if node is None:
-        msg = note or f'Glazyr: node {node_id} not in current page state. Peek again.'
+        msg = note or f'Glazyr: node {node_id} not in current page state (stale_node). Peek again.'
         ref = _trace_action('click', target=_trace_target(node_id))
-        _trace_outcome(ref, 'observed', status='error', error=msg)
+        _trace_outcome(ref, 'observed', status='error',
+                       error_class='stale_node', error=msg)
         return msg
     real_id = node.content_attributes.common_ancestor_dom_node_id
+    if intended_sig is None:
+        intended_sig = _state['sigs'].get(real_id)
     old_seq = _state['seq']
     old_doc = _state['doc_key']
     # Write-ahead: the click exists in the record before it happens.
@@ -1686,14 +2658,50 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
     _state['trace_action'] = ref
     try:
         try:
-            err, method = _click_with_fallback(node, node_id)
+            err, err_class, method = _click_with_fallback(node, node_id)
         except Exception as e:
             _trace_outcome(ref, 'asserted', status='error',
+                           error_class='cdp_error',
                            error=f'{type(e).__name__}: {e}')
             raise
+        if err and err_class == 'stale_node' and intended_sig is not None:
+            # v0.3.6 (#1): click hit a stale/detached node -> re-peek once,
+            # re-match by text/role, retry once before surfacing error.
+            _trace_outcome(ref, 'observed', status='error',
+                           error_class='stale_node',
+                           error=f'Glazyr: node {node_id}: {err}.')
+            dead_ids = {node_id, real_id}
+            cur_seq = _state['seq']
+            refresh_apc()
+            if _state['seq'] == cur_seq:
+                wait_for_new_seq(cur_seq, timeout=2.0)
+            m_node, m_note = _rematch_for_click(intended_sig, node_id, exclude_ids=dead_ids)
+            if m_node is not None:
+                node = m_node
+                note = m_note
+                real_id = node.content_attributes.common_ancestor_dom_node_id
+                old_seq = _state['seq']
+                old_doc = _state['doc_key']
+                ref = _trace_action('click', cause='bridge_recovery',
+                                    target=_trace_target(node_id, real_id, node))
+                cap = 'inferred'
+                _state['trace_action'] = ref
+                try:
+                    err, err_class, method = _click_with_fallback(node, real_id)
+                except Exception as e:
+                    _trace_outcome(ref, 'asserted', status='error',
+                                   error_class='cdp_error',
+                                   error=f'{type(e).__name__}: {e}')
+                    raise
+            else:
+                msg = (f'Glazyr: node {node_id}: {err} (stale_node; re-peeked '
+                       f'once but target could not be uniquely re-matched). Peek again.')
+                return msg
         if err:
-            msg = f'Glazyr: node {node_id}: {err}.'
-            _trace_outcome(ref, 'asserted', status='error', error=msg)
+            ec = err_class or _classify_error(err)
+            msg = f'Glazyr: node {node_id}: {err} ({ec}).'
+            _trace_outcome(ref, 'asserted', status='error',
+                           error_class=ec, error=msg)
             return msg
         # Bridge-asserted overlay for form controls: radios/checkboxes get a
         # CHECKED annotation the agent can see in the next peek (the producer
@@ -1747,6 +2755,9 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
                 break
     finally:
         _state['trace_action'] = None
+    settled = True
+    if changed:
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
     new_doc = _state['doc_key']
     if changed:
         if new_doc is not None and new_doc != old_doc:
@@ -1759,7 +2770,9 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
             # seq moved but no document identity to prove a navigation.
             _trace_outcome(ref, 'inferred', status='ok', navigated='unknown',
                            method=method, new_state=_state_ref())
-        out = do_peek(level, force=True)
+        out = do_peek(level, force=True, record_stub=settled)
+        if not settled:
+            out += '\nnote: state may still be settling'
         return (note + '\n' + out) if note else out
     # No new document within the wait: a timeout-based "false" is
     # inferred; any CHECKED delta is a bridge assertion on top.
@@ -1777,6 +2790,67 @@ def glazyr_click(node_id: int, level: str = 'standard') -> str:
     _state['tokens_served'] += toks
     return ack + f'\n# glazyr tokens_this_read={toks} tokens_served_total={_state["tokens_served"]}'
 
+_TYPE_SETTLE_MAX_MS = 1200
+
+
+def _form_subtree_snapshot(apc, target_id):
+    """Return (enclosing_form_or_container_id, {dom_id: attr_type}) for the
+    form (or nearest parent container) holding target_id."""
+    if apc is None:
+        return None, {}
+    def find_path(n, path):
+        did = n.content_attributes.common_ancestor_dom_node_id
+        cur = path + [n]
+        if did == target_id:
+            return cur
+        for c in n.children_nodes:
+            r = find_path(c, cur)
+            if r is not None:
+                return r
+        return None
+    path = find_path(apc.root_node, [])
+    if not path:
+        return None, {}
+    anc = next((n for n in reversed(path[:-1])
+                if T.get(n.content_attributes.attribute_type) == 'FORM'), None)
+    if anc is None:
+        anc = path[-2] if len(path) >= 2 else path[0]
+    anc_id = anc.content_attributes.common_ancestor_dom_node_id or None
+    nodes_map = {}
+    def collect(n):
+        did = n.content_attributes.common_ancestor_dom_node_id
+        tname = T.get(n.content_attributes.attribute_type, '?')
+        if did:
+            nodes_map[did] = tname
+        for c in n.children_nodes:
+            collect(c)
+    collect(anc)
+    return anc_id, nodes_map
+
+
+def _detect_type_rerender(seq_before, doc_before, real_id, form_root_id, form_nodes_before):
+    """Check whether page state advanced materially (seq jump >= 2,
+    document change, or form/sibling nodes replaced/removed)."""
+    if _state['doc_key'] != doc_before:
+        return True
+    if _state['seq'] - seq_before >= 2:
+        return True
+    if real_id not in _state['nodes']:
+        return True
+    if form_root_id is not None and form_root_id not in _state['nodes']:
+        return True
+    if form_nodes_before:
+        _cur_root, cur_nodes = _form_subtree_snapshot(_state['apc'], real_id)
+        for did in form_nodes_before:
+            if did != real_id and did not in cur_nodes:
+                return True
+        # Non-TEXT interactive/control/link nodes added inside the form subtree
+        for did, tname in cur_nodes.items():
+            if did not in form_nodes_before and tname in ('FORM_CONTROL', 'ANCHOR', 'FORM'):
+                return True
+    return False
+
+
 @mcp.tool()
 def glazyr_type(node_id: int, text: str) -> str:
     """Focus the element with the given node id and type text into it.
@@ -1789,16 +2863,22 @@ def glazyr_type(node_id: int, text: str) -> str:
         # Field kind unknown here: redact (the safe direction).
         ref = _trace_action('type', target=_trace_target(node_id),
                             value_redacted=True)
-        _trace_outcome(ref, _guard_error_provenance(), status='error', error=err)
+        _trace_outcome(ref, _guard_error_provenance(), status='error',
+                       error_class='producer_dead', error=err)
         return err
     node, note = resolve_node(node_id)
     if node is None:
         msg = note or f'Glazyr: node {node_id} not in current page state. Peek again.'
         ref = _trace_action('type', target=_trace_target(node_id),
                             value_redacted=True)
-        _trace_outcome(ref, 'observed', status='error', error=msg)
+        _trace_outcome(ref, 'observed', status='error',
+                       error_class='stale_node', error=msg)
         return msg
     real_id = node.content_attributes.common_ancestor_dom_node_id
+    node_desc = _node_desc(real_id, node)
+    seq_before = _state['seq']
+    doc_before = _state['doc_key']
+    form_root_id, form_nodes_before = _form_subtree_snapshot(_state['apc'], real_id)
     secret = _is_credential(node)
     if secret:
         ref = _trace_action('type', target=_trace_target(node_id, real_id, node),
@@ -1807,16 +2887,19 @@ def glazyr_type(node_id: int, text: str) -> str:
         ref = _trace_action('type', target=_trace_target(node_id, real_id, node),
                             value=text)
     _state['trace_action'] = ref
+    rerendered = False
     try:
         try:
             err = _click_node(node)
             if err:
                 msg = f'Glazyr: node {node_id}: {err}.'
-                _trace_outcome(ref, 'asserted', status='error', error=msg)
+                _trace_outcome(ref, 'asserted', status='error',
+                               error_class='no_geometry', error=msg)
                 return msg
             cdp('Input.insertText', {'text': text})
         except Exception as e:
             _trace_outcome(ref, 'asserted', status='error',
+                           error_class='cdp_error',
                            error=f'{type(e).__name__}: {e}')
             raise
         if secret:
@@ -1828,15 +2911,49 @@ def glazyr_type(node_id: int, text: str) -> str:
         else:
             shown = repr(text)
             _overlay_set(real_id, 'value', f'value={text!r} (bridge-asserted)')
+        # v0.3.7 (Item 5): detect material page state advance / form re-render
+        # during type so callers know sibling nodes may have been replaced.
+        # An initial +1 seq tick (typing echo) must not end detection early;
+        # return early only after a re-render or seq jump >= 2 has settled.
+        last_seq, _ = read_payload()
+        if not last_seq:
+            last_seq = _state['seq']
+        now = time.monotonic()
+        last_change = now
+        deadline = now + (_TYPE_SETTLE_MAX_MS / 1000.0)
+        if last_seq != seq_before:
+            refresh_apc()
+            rerendered = _detect_type_rerender(
+                seq_before, doc_before, real_id, form_root_id, form_nodes_before)
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if rerendered and (now - last_change) >= 0.25:
+                break
+            time.sleep(min(0.05, max(0.005, deadline - now)))
+            seq_now, _ = read_payload()
+            if seq_now and seq_now != last_seq:
+                last_seq = seq_now
+                last_change = time.monotonic()
+                refresh_apc()
+                rerendered = _detect_type_rerender(
+                    seq_before, doc_before, real_id, form_root_id, form_nodes_before)
+        refresh_apc()
+        rerendered = _detect_type_rerender(
+            seq_before, doc_before, real_id, form_root_id, form_nodes_before)
     finally:
         _state['trace_action'] = None
     # The producer never reports form values back: a fill stays
     # asserted for its whole life (FILLS_OBSERVABLE is False).
     _trace_outcome(ref, 'inferred' if real_id != node_id else 'asserted',
                    status='ok')
-    ack = (f'Glazyr: typed {len(text)} chars into {_node_desc(real_id, node)} '
+    ack = (f'Glazyr: typed {len(text)} chars into {node_desc} '
            f'→ value={shown} (bridge-asserted). Page state confirms it '
            f'after the next navigation.')
+    if rerendered:
+        ack += (f'\nnote: page state advanced to seq {_state["seq"]} during '
+                f'type; sibling nodes may have been replaced — re-find before clicking.')
     if note:
         ack = note + '\n' + ack
     return ack
@@ -1858,13 +2975,19 @@ def glazyr_scroll(direction: str = 'down', amount: int = 600,
         cdp('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 400, 'y': 300, 'deltaX': 0, 'deltaY': dy})
     except Exception as e:
         _trace_outcome(ref, 'asserted', status='error',
+                       error_class='cdp_error',
                        error=f'{type(e).__name__}: {e}')
         raise
     wait_for_new_seq(old_seq, timeout=5)
     changed = (_state['doc_key'] != old_doc) if old_doc is not None \
         else (_state['seq'] != old_seq)
+    settled = True
+    if changed:
+        settled = _wait_for_settle(quiet_ms=800, max_wait_ms=2500)
     _trace_outcome(ref, 'asserted', status='ok', new_state=_state_ref())
-    out = do_peek(level, force=changed)
+    out = do_peek(level, force=changed, record_stub=settled)
+    if changed and not settled:
+        out += '\nnote: state may still be settling'
     if not changed:
         out += '\n# note: scroll did not trigger a state refresh in v0 (producer writes on load); geometry in the previous state remains valid for clicks.'
     return out
@@ -1959,20 +3082,15 @@ def glazyr_trace(mode: str = 'summary', file: str = '', session: str = '',
                          session=session, url=url, since=since,
                          limit=limit or None,
                          live_probe=_live_probe, count_tokens=count_tokens,
-                         tokenizer=TOKENIZER, writer_note=note)
+                         tokenizer=TOKENIZER, writer_note=note,
+                         kill_record=_read_kill_record() if mode == 'tail' else None)
 
 # ---------- resident mode (v0.3.2) ----------
 def _glazyr_home():
     return os.environ.get('GLAZYR_HOME') or os.path.join(
         os.path.expanduser('~'), '.glazyr')
 
-def _package_version():
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               '..', 'package.json')) as f:
-            return json.load(f).get('version', 'unknown')
-    except Exception:
-        return 'unknown'
+
 
 # The client->server methods MCP SDK 1.30.x understands. Anything
 # outside this set never reaches the SDK validator (see the shield
@@ -2022,13 +3140,16 @@ def _run_resident():
     if os.fork() != 0:
         os._exit(0)
     os.setsid()
+    _BRIDGE_INFO['started_at'] = time.time()
+    _BRIDGE_INFO['epoch'] = _epoch_of(os.getpid())
 
     home = _glazyr_home()
     os.makedirs(home, exist_ok=True)
-    sock_path = os.path.join(home, 'resident.sock')
-    json_path = os.path.join(home, 'resident.json')
-    hb_path = os.path.join(home, 'resident.heartbeat')
-    lock_path = os.path.join(home, 'resident.lock')
+    suf = _resident_suffix()
+    sock_path = os.path.join(home, f'resident{suf}.sock')
+    json_path = os.path.join(home, f'resident{suf}.json')
+    hb_path = os.path.join(home, f'resident{suf}.heartbeat')
+    lock_path = os.path.join(home, f'resident{suf}.lock')
     idle_s = int(os.environ.get('GLAZYR_RESIDENT_IDLE_S', '900'))
 
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -2116,7 +3237,8 @@ def _run_resident():
                                        'version': _package_version(),
                                        'bridge_version': VERSION,
                                        'pid': os.getpid(),
-                                       'home': home}}) + '\n').encode())
+                                       'home': home,
+                                       'cdp_port': CDP_PORT}}) + '\n').encode())
                         await writer.drain()
                         continue
                     if method is not None and \
@@ -2200,6 +3322,7 @@ def _run_resident():
         with open(json_path, 'w') as f:
             json.dump({'pid': os.getpid(), 'sock': sock_path,
                        'version': _package_version(),
+                       'cdp_port': CDP_PORT,
                        'started_at': time.time()}, f)
         loop = asyncio.get_running_loop()
         stop = asyncio.Event()
@@ -2238,14 +3361,53 @@ def _run_resident():
         # Clean shutdown: our browser goes with us, rendezvous files
         # are removed, the instance lock releases on process exit.
         popen = _state['browser']
+        browser_kills = []
         if popen is not None and popen.poll() is None:
+            bpid = popen.pid
+            sig_used = 'SIGTERM'
             try:
-                os.killpg(popen.pid, 15)
+                os.killpg(bpid, 15)
             except Exception:
                 try:
                     popen.terminate()
                 except Exception:
                     pass
+            t0 = time.time()
+            while _pid_alive(bpid) and time.time() - t0 < 3.0:
+                time.sleep(0.1)
+            if _pid_alive(bpid):
+                sig_used = 'SIGKILL'
+                try:
+                    os.killpg(bpid, 9)
+                except Exception:
+                    try:
+                        popen.kill()
+                    except Exception:
+                        pass
+                t1 = time.time()
+                while _pid_alive(bpid) and time.time() - t1 < 3.0:
+                    time.sleep(0.1)
+            browser_kills.append({'pid': bpid, 'epoch': _epoch_of(bpid), 'role': 'browser',
+                                  'signal': sig_used,
+                                  'confirmed_dead': not _pid_alive(bpid)})
+        shell_victims = ([] if (_state.get('browser') is None and _other_bridge_owns_port())
+                         else _shell_pids())
+        for pid in shell_victims:
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+            t2 = time.time()
+            while _pid_alive(pid) and time.time() - t2 < 2.0:
+                time.sleep(0.1)
+            browser_kills.append({'pid': pid, 'role': 'browser',
+                                  'signal': 'SIGKILL',
+                                  'confirmed_dead': not _pid_alive(pid)})
+        _write_kill_record('resident_shutdown',
+                           killed_pids=[{'pid': os.getpid(), 'epoch': _epoch_of(os.getpid()),
+                                         'role': 'resident',
+                                         'signal': 'SIGTERM', 'confirmed_dead': True}],
+                           browser_pids=browser_kills)
         for f in (sock_path, json_path, hb_path):
             try:
                 os.unlink(f)

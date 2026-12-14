@@ -2,7 +2,7 @@
 
 Zero-copy browser perception infrastructure for AI agents.
 
-**npm:** [@glazyr/mcp](https://www.npmjs.com/package/@glazyr/mcp) · **Site:** [glazyr.com](https://glazyr.com) · **Benchmarks:** [glazyr.com/benchmarks](https://glazyr.com/benchmarks)
+**npm:** [@glazyr/mcp](https://www.npmjs.com/package/@glazyr/mcp) · **Site:** [glazyr.com](https://glazyr.com) · **Benchmark:** [report and drivers](benchmarks/comparison-2026-11-21.md)
 
 Glazyr is a patched Chromium whose page-content producer writes the page's
 semantic tree directly into shared memory. An external process reads that
@@ -35,23 +35,34 @@ instead of test scripts.
 
 ## Benchmark
 
-Measured by Mieruka across identical tasks, counting every token served
-to the agent:
+Measured on identical tasks, same machine (Nov 21, 2026; every token
+served to the agent counted with tiktoken `cl100k_base`):
 
-| Stack | Total tokens |
-| --- | ---: |
-| Glazyr | 52,790 |
-| Playwright MCP | 312,403 |
-| Raw CDP | 3,885,586 |
+| Flow | Glazyr | Raw CDP | Playwright MCP | Text extraction |
+| --- | ---: | ---: | ---: | ---: |
+| Wikipedia → Blink | 7,108 | 65,891 | 71,266 | 6,804 |
+| httpbin form | 1,296 | 2,112 | 2,666 | 226* |
+| python.org fact | 371 | 46,734 | 57,061 | 6,370 |
+| **Total** | **8,775** | **114,737** | **130,993** | **13,400** |
 
-5.9× fewer tokens than Playwright MCP, 74× fewer than raw CDP.
+13× fewer tokens than raw CDP, 15× fewer than Playwright MCP. Honest
+caveat: text extraction wins pure article reading by a hair — it cannot
+click, type, or act on JavaScript-driven pages. Glazyr can.
 
-Full results and receipts: [glazyr.com/benchmarks](https://glazyr.com/benchmarks)
+![Token totals across the four stacks](benchmarks/comparison-chart-2026-11-21.png)
+
+Full report, method notes, and the driver scripts for all four stacks:
+[benchmarks/comparison-2026-11-21.md](benchmarks/comparison-2026-11-21.md)
 
 ## Install
 
-Add to your MCP client config (Claude Code, Claude Desktop, Cursor,
-Antigravity, any MCP client):
+First run downloads the browser bundle (~106 MB) and creates a Python
+environment under `~/.glazyr` — expect a minute or two. After that,
+startup is silent and the browser launches and manages itself.
+
+### Linux / WSL2
+
+Use this JSON block in your client's config file:
 
 ```json
 {
@@ -64,11 +75,25 @@ Antigravity, any MCP client):
 }
 ```
 
-First run downloads the browser bundle (~106 MB) and creates a Python
-environment under `~/.glazyr` — expect a minute or two. After that,
-startup is silent and the browser launches and manages itself.
+Exact config file locations by client:
 
-**Windows:** run Glazyr inside WSL2 and point your client at it:
+- **Antigravity:** global config is `~/.gemini/config/mcp_config.json`, and a workspace `.mcp.json` is project-scoped.
+- **Claude Code:** `~/.claude.json` (global) or `.mcp.json` (project-scoped).
+- **Claude Desktop:** `~/.config/Claude/claude_desktop_config.json`.
+- **Cursor:** `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project-scoped).
+- **Codex:** `~/.codex/config.toml` (global) or `.codex/config.toml` (project-scoped):
+
+```toml
+[mcp_servers.glazyr]
+command = "npx"
+args = ["-y", "@glazyr/mcp"]
+```
+
+### Windows (via WSL2)
+
+On Windows, bare `npx` exits on `win32` by design — run Glazyr inside
+WSL2 and configure your Windows MCP client using the `wsl.exe` form
+(adjust the distro name and user to yours):
 
 ```json
 {
@@ -81,7 +106,19 @@ startup is silent and the browser launches and manages itself.
 }
 ```
 
-(adjust the distro name and user to yours).
+Exact Windows config file locations (using the `wsl.exe` entry above):
+
+- **Antigravity:** global config is `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_config.json`), and a workspace `.mcp.json` is project-scoped.
+- **Claude Code:** `%USERPROFILE%\.claude.json` (global) or `.mcp.json` (project-scoped).
+- **Claude Desktop:** `%APPDATA%\Claude\claude_desktop_config.json`.
+- **Cursor:** `%USERPROFILE%\.cursor\mcp.json` (global) or `.cursor\mcp.json` (project-scoped).
+- **Codex:** `%USERPROFILE%\.codex\config.toml` (global) or `.codex\config.toml` (project-scoped):
+
+```toml
+[mcp_servers.glazyr]
+command = "wsl.exe"
+args = ["-d", "Ubuntu", "-u", "root", "--", "npx", "-y", "@glazyr/mcp"]
+```
 
 ## Requirements
 
