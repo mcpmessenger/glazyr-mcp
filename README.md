@@ -1,5 +1,7 @@
 # Glazyr MCP
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/mcpmessenger-glazyr-mcp-du699t?v=3e6b7718edef7ba827b1ccf68d3c5bbf)](https://m8ven.ai/mcp/mcpmessenger-glazyr-mcp-du699t?s=readme)
+
 Zero-copy browser perception infrastructure for AI agents.
 
 **npm:** [@glazyr/mcp](https://www.npmjs.com/package/@glazyr/mcp) · **Site:** [glazyr.com](https://glazyr.com) · **Benchmark:** [report and drivers](benchmarks/comparison-2026-11-21.md)

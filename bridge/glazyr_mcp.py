@@ -94,6 +94,7 @@ except Exception as _e:  # ImportError for rfc8785, most likely
     _TRACE_UNAVAILABLE = f'{type(_e).__name__}: {_e}'
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 SHELL = os.environ.get("GLAZYR_SHELL", "/root/chromium/src/out/Default/headless_shell")
 SEM_SIZE = 4 * 1024 * 1024
@@ -2258,7 +2259,12 @@ def _format_ts_age(ts_str, at_epoch=None):
     return ts_disp, age_disp, t
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def glazyr_status() -> str:
     """Bridge and browser health: current URL/title, state sequence,
     command-channel (CDP) health, last error if any, tokens served.
@@ -2366,25 +2372,43 @@ def glazyr_status() -> str:
         lines.append('history: ' + '; '.join(history_parts))
     return '\n'.join(lines)
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
 def glazyr_peek(level: str = 'standard', force: bool = False) -> str:
     """Current page state from Glazyr shared memory, filtered.
     level: light | standard | aggressive. Node ids in [brackets] are the
     handles for glazyr_click / glazyr_type. If nothing changed since the
     last read you get a short stub instead of the full state; pass
-    force=true to resend it."""
+    force=true to resend it.
+    May launch the local browser on first use if it isn't already running."""
     return do_peek(level, force=force)
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
 def glazyr_peek_raw() -> str:
     """Unfiltered page state (merged serialization, no elision). Use when
-    the filtered view is missing something; costs more tokens."""
+    the filtered view is missing something; costs more tokens.
+    May launch the local browser on first use if it isn't already running."""
     return do_peek('none')
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
 def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
     """Serialize just one node's subtree - the targeted way to recover a
-    truncated paragraph or inspect one section without a raw read."""
+    truncated paragraph or inspect one section without a raw read.
+    May launch the local browser on first use if it isn't already running."""
     ensure_browser()
     err = _guard_state_fresh()
     if err:
@@ -2414,14 +2438,20 @@ def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
                 provenance='inferred' if note else 'observed')
     return text + '\n' + _footer(toks, read_ms, level)
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
 def glazyr_find(query: str, limit: int = 20) -> str:
     """Find nodes whose text, label, URL, or form field name/value
     contains the query (case-insensitive, phrase-exact substring).
     Heading and paragraph text is searched too, and a match against
     the page title is reported. Returns matching nodes with their
     ids - use it to target a peek_subtree or a click without reading
-    the whole page."""
+    the whole page.
+    May launch the local browser on first use if it isn't already running."""
     ensure_browser()
     if not refresh_apc():
         msg = 'Glazyr: no page state yet. Navigate somewhere first.'
@@ -2529,7 +2559,12 @@ def _validate_nav_url(url):
     return scheme or 'missing'
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+))
 def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> str:
     """Navigate the Glazyr browser to a URL. By default returns a
     summary (URL, title, node counts, heading outline) - verified to be
@@ -2619,7 +2654,12 @@ def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> st
                'navigation retried successfully.\n' + out)
     return out
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=True,
+))
 def glazyr_click(node_id: int, level: str = 'standard') -> str:
     """Click the element with the given node id (from glazyr_peek output).
     If the click navigates, returns the new page state; if not, returns a
@@ -2851,7 +2891,12 @@ def _detect_type_rerender(seq_before, doc_before, real_id, form_root_id, form_no
     return False
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+))
 def glazyr_type(node_id: int, text: str) -> str:
     """Focus the element with the given node id and type text into it.
     The value is annotated (bridge-asserted) in subsequent peeks.
@@ -2958,7 +3003,12 @@ def glazyr_type(node_id: int, text: str) -> str:
         ack = note + '\n' + ack
     return ack
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+))
 def glazyr_scroll(direction: str = 'down', amount: int = 600,
                   level: str = 'standard') -> str:
     """Scroll the page down (or up) by amount pixels. Returns new state
@@ -3019,7 +3069,12 @@ def _resolve_trace_file(file):
         raise ValueError(f'not a trace file (expected *{gt.TRACE_SUFFIX}): {file}')
     return file if os.path.isabs(file) else os.path.join(_trace_dir(), file)
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+))
 def glazyr_trace(mode: str = 'summary', file: str = '', session: str = '',
                  url: str = '', since: int | None = None, limit: int = 0,
                  text: str = '', label: str = '') -> str:
