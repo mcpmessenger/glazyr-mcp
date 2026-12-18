@@ -314,7 +314,9 @@ class BridgeFixes(unittest.TestCase):
 
     def test_tokenizer_recorded(self):
         self.assertIn(self.gm.TOKENIZER, ('cl100k', 'chars/4'))
-        self.assertEqual(self.gm.VERSION, '0.3.7')
+        with open(os.path.join(REPO, 'package.json'), encoding='utf-8') as f:
+            pkg_version = json.load(f)['version']
+        self.assertEqual(self.gm.VERSION, pkg_version)
 
 
 if __name__ == '__main__':

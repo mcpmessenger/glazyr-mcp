@@ -2380,10 +2380,11 @@ def glazyr_status() -> str:
 ))
 def glazyr_peek(level: str = 'standard', force: bool = False) -> str:
     """Current page state from Glazyr shared memory, filtered.
-    level: light | standard | aggressive. Node ids in [brackets] are the
-    handles for glazyr_click / glazyr_type. If nothing changed since the
-    last read you get a short stub instead of the full state; pass
-    force=true to resend it.
+    level: light | standard | aggressive. For fact-finding, prefer one
+    standard-level read over repeated light peeks. Node ids in [brackets]
+    are the handles for glazyr_click / glazyr_type. If nothing changed
+    since the last read you get a short stub instead of the full state;
+    pass force=true to resend it.
     May launch the local browser on first use if it isn't already running."""
     return do_peek(level, force=force)
 
@@ -2445,12 +2446,13 @@ def glazyr_peek_subtree(node_id: int, level: str = 'standard') -> str:
     openWorldHint=True,
 ))
 def glazyr_find(query: str, limit: int = 20) -> str:
-    """Find nodes whose text, label, URL, or form field name/value
-    contains the query (case-insensitive, phrase-exact substring).
-    Heading and paragraph text is searched too, and a match against
-    the page title is reported. Returns matching nodes with their
-    ids - use it to target a peek_subtree or a click without reading
-    the whole page.
+    """Locate nodes whose text, label, URL, or form field name/value
+    contains the query (case-insensitive, phrase-exact substring; heading,
+    paragraph, and page-title text are searched too). Use it as a locator
+    to target a glazyr_peek_subtree read or a click, most useful after a
+    substantive page read (glazyr_navigate full=true or glazyr_peek).
+    Returns only the matched nodes and their ids with no surrounding
+    parent, section, or table-header context.
     May launch the local browser on first use if it isn't already running."""
     ensure_browser()
     if not refresh_apc():
@@ -2566,12 +2568,11 @@ def _validate_nav_url(url):
     openWorldHint=True,
 ))
 def glazyr_navigate(url: str, level: str = 'standard', full: bool = False) -> str:
-    """Navigate the Glazyr browser to a URL. By default returns a
-    summary (URL, title, node counts, heading outline) - verified to be
-    the target page, not a late write from the previous one. Use
-    glazyr_peek / glazyr_find / glazyr_peek_subtree to read the page;
-    pass full=true to get the full state at the given level directly,
-    as before.
+    """Navigate the Glazyr browser to a URL; by default this returns an
+    orientation summary (URL, title, node counts, headings only — no body,
+    row, or cell values). For fact-finding, pass full=true to get the full
+    page state at the given level in this same call. The returned state is
+    verified to be the target page, not a late write from the previous one.
 
     v0.2.3: if the navigation cannot be confirmed against the state
     channel (dead renderer, wedged target), the browser is relaunched
@@ -3086,10 +3087,13 @@ def glazyr_trace(mode: str = 'summary', file: str = '', session: str = '',
     actions) | failures | url (needs url=) | since (needs since=<n>:
     what changed after event n) | verify (chain report) | note
     (records text= as your goal/subgoal/observation; label= goal |
-    subgoal | observation). file= reads another trace (e.g. a dead
-    session's, to resume it); session= restricts to one session
-    ('*' = all). Every response ends with its own token cost, the
-    chain head hash and chain status."""
+    subgoal | observation) | export (pure read returning the full
+    hash-chained event log as one JSON document with per-event class
+    fields, verifiable offline with bridge/glazyr_verify.py). file=
+    reads another trace (e.g. a dead session's, to resume it); session=
+    restricts to one session ('*' = all, ignored by export to preserve
+    chain integrity). Text views end with their own token cost, chain
+    head hash and chain status; export returns raw JSON."""
     off = _trace_off_reason()
     w = _tracer()
     mode = (mode or 'summary').strip().lower()
@@ -3133,6 +3137,11 @@ def glazyr_trace(mode: str = 'summary', file: str = '', session: str = '',
                     if pred else '')
             return (f'Glazyr trace: this bridge instance has written no events '
                     f'yet, so it has no trace file.{hint}')
+    if mode == 'export':
+        if w is not None and w.path and os.path.abspath(path) == os.path.abspath(w.path):
+            with w.lock:
+                return gt.export_trace(path, glazyr_version=VERSION)
+        return gt.export_trace(path, glazyr_version=VERSION)
     return gt.build_view(path, mode=mode, caller=_cur_session(),
                          session=session, url=url, since=since,
                          limit=limit or None,

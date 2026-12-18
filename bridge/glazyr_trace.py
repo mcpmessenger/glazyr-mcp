@@ -29,6 +29,7 @@ FORMAT_V = 1
 GENESIS = hashlib.sha256(b'').hexdigest()
 MAX_INT = 2 ** 53 - 1
 TRACE_SUFFIX = '.trace.jsonl'
+EXPORT_FORMAT = 'glazyr-trace-export/1'
 
 _SURROGATE = re.compile('[\ud800-\udfff]')
 _TS_RE = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
@@ -714,10 +715,46 @@ def resolve_scope(rep_sessions, requested, caller):
     return last, f'session {last} ({why}most recent in file; session="*" for all)'
 
 
+def event_class(ev):
+    """Explicit export class using the TraceWriter's own event kind
+    vocabulary (no parallel taxonomy)."""
+    return ev.get('kind', 'unknown')
+
+
+def export_trace(path, glazyr_version='unknown'):
+    """Pure read: export the trace file's full hash-chained verified event
+    log as one JSON document (glazyr-trace-export/1)."""
+    events = []
+    class_counts = collections.Counter()
+
+    def collect(ev):
+        cls = event_class(ev)
+        out_ev = dict(ev)
+        out_ev['class'] = cls
+        events.append(out_ev)
+        class_counts[cls] += 1
+
+    rep = verify_file(path, on_event=collect)
+    if not rep['exists']:
+        return f'Glazyr trace: no such file: {path}'
+    doc = {
+        'format': EXPORT_FORMAT,
+        'glazyr_version': glazyr_version,
+        'exported_at': now_ts(),
+        'event_count': len(events),
+        'chain_head': rep['head'] or GENESIS,
+        'class_counts': dict(sorted(class_counts.items())),
+        'events': events,
+    }
+    return json.dumps(doc, ensure_ascii=False, indent=2)
+
+
 def build_view(path, mode='summary', caller=None, session=None, url=None,
                since=None, limit=None, live_probe=None, count_tokens=None,
                tokenizer='chars/4', writer_note=None, kill_record=None):
     """Render one glazyr_trace response (body + footer) for a file."""
+    if mode == 'export':
+        return export_trace(path)
     count_tokens = count_tokens or (lambda s: max(1, len(s) // 4))
     sess_counts = collections.OrderedDict()
 
@@ -743,7 +780,7 @@ def build_view(path, mode='summary', caller=None, session=None, url=None,
                 'since': _v_since, 'verify': _v_verify}.get(mode)
     if renderer is None:
         return (f'Glazyr trace: unknown mode {mode!r}. Modes: summary, tail, '
-                f'failures, url, since, verify, note.')
+                f'failures, url, since, verify, note, export.')
     if mode == 'url' and not url:
         return 'Glazyr trace: url mode needs url=<the URL to report on>.'
     if mode == 'since' and since is None:
